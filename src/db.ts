@@ -31,14 +31,19 @@ export class Store {
   }
 
   put<T extends { id: string }>(kind: string, item: T): T {
-    this.db.prepare("INSERT INTO records VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data")
+    this.db
+      .prepare(
+        "INSERT INTO records VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data",
+      )
       .run(kind, item.id, json(item));
     return item;
   }
 
   get<T>(kind: string, id: string): T | undefined {
-    const row = this.db.prepare("SELECT data FROM records WHERE kind=? AND id=?").get(kind, id);
-    return row && JSON.parse(String(row.data)) as T;
+    const row = this.db
+      .prepare("SELECT data FROM records WHERE kind=? AND id=?")
+      .get(kind, id);
+    return row && (JSON.parse(String(row.data)) as T);
   }
 
   require<T>(kind: string, id: string): T {
@@ -48,37 +53,63 @@ export class Store {
   }
 
   list<T>(kind: string): T[] {
-    return this.db.prepare("SELECT data FROM records WHERE kind=? ORDER BY rowid DESC")
-      .all(kind).map((row) => JSON.parse(String(row.data)) as T);
+    return this.db
+      .prepare("SELECT data FROM records WHERE kind=? ORDER BY rowid DESC")
+      .all(kind)
+      .map((row) => JSON.parse(String(row.data)) as T);
   }
 
-  task(id: string) { return this.require<Task>("task", id); }
-  saveTask(task: Task) { return this.put("task", task); }
+  task(id: string) {
+    return this.require<Task>("task", id);
+  }
+  saveTask(task: Task) {
+    return this.put("task", task);
+  }
 
   event(taskID: string, runID: string | null, type: string, data: unknown) {
-    this.db.prepare("INSERT INTO timeline(task,data) VALUES(?,?)")
+    this.db
+      .prepare("INSERT INTO timeline(task,data) VALUES(?,?)")
       .run(taskID, json({ taskID, runID, type, data, createdAt: now() }));
   }
 
   events(taskID: string, after: number) {
-    return this.db.prepare("SELECT * FROM timeline WHERE task=? AND seq>? ORDER BY seq LIMIT 200")
-      .all(taskID, after).map((row) => ({ sequence: Number(row.seq), ...JSON.parse(String(row.data)) }));
+    return this.db
+      .prepare(
+        "SELECT * FROM timeline WHERE task=? AND seq>? ORDER BY seq LIMIT 200",
+      )
+      .all(taskID, after)
+      .map((row) => ({
+        sequence: Number(row.seq),
+        ...JSON.parse(String(row.data)),
+      }));
   }
 
   recover() {
     this.transaction(() => {
       for (const operation of this.list<Operation>("operation")) {
-        if (operation.state === "running") this.put("operation", { ...operation, state: "unknown" });
+        if (operation.state === "running")
+          this.put("operation", { ...operation, state: "unknown" });
       }
       for (const task of this.list<Task>("task")) {
-        if (!["planning", "executing", "verifying"].includes(task.status)) continue;
+        if (!["planning", "executing", "verifying"].includes(task.status))
+          continue;
         this.saveTask({ ...task, status: "awaiting_user" });
         const run = task.runID && this.get<Run>("run", task.runID);
-        if (run) this.put("run", { ...run, status: "failed", reason: "RUN_INTERRUPTED" });
-        this.event(task.id, task.runID ?? null, "run_stopped", { status: "awaiting_user", reason: "RUN_INTERRUPTED" });
+        if (run)
+          this.put("run", {
+            ...run,
+            status: "failed",
+            reason: "RUN_INTERRUPTED",
+          });
+        this.event(task.id, task.runID ?? null, "run_stopped", {
+          status: "awaiting_user",
+          reason: "RUN_INTERRUPTED",
+        });
       }
     });
   }
 
-  close() { this.db.close(); }
+  close() {
+    this.db.close();
+  }
 }
