@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Personal Dot</title>
+    <link rel="stylesheet" href="/assets/styles.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="rail">
+        <div class="brand"><span class="brand-mark">✦</span> Personal Dot</div>
+        <button class="primary" id="new-task">＋ 新建任务</button>
+        <div class="rail-label">DOTS</div>
+        <button class="dot active" data-dot="zhuma">
+          <span class="dot-icon">筑</span
+          ><span><strong>筑码</strong><small>源码查证与修改</small></span>
+        </button>
+        <button class="dot" data-dot="review">
+          <span class="dot-icon muted">复</span
+          ><span><strong>复盘</strong><small>面试复练</small></span>
+        </button>
+        <div class="rail-label">任务记录</div>
+        <nav id="tasks" aria-label="任务记录"></nav>
+        <button class="nav" id="memories">◇ 记忆库</button>
+        <div class="rail-footer">
+          <span class="status-dot"></span> 本地工作区
+        </div>
+      </aside>
+      <main class="main">
+        <header class="topbar">
+          <div>
+            <div class="eyebrow" id="eyebrow">个人工作台</div>
+            <h1 id="title">筑码 · 全栈开发</h1>
+          </div>
+          <div class="top-actions">
+            <span class="model-chip" id="model">正在连接</span
+            ><a class="icon-button" href="/" aria-label="刷新工作台">↻</a>
+          </div>
+        </header>
+        <section class="content">
+          <div class="conversation" id="conversation" aria-live="polite"></div>
+          <form id="compose" class="composer">
+            <div class="fields" id="code-fields">
+              <label
+                >任务<select id="mode">
+                  <option value="inspect">源码查证</option>
+                  <option value="edit">受控修改</option>
+                </select></label
+              >
+              <label>仓库<select id="repo"></select></label>
+              <label>版本<input id="ref" placeholder="HEAD" /></label>
+            </div>
+            <label id="paths-label" hidden
+              >允许修改的路径<input
+                id="paths"
+                placeholder="例如 src/app.ts, tests/app.test.ts"
+            /></label>
+            <label class="sr-only" for="prompt">任务内容</label>
+            <textarea
+              id="prompt"
+              required
+              placeholder="描述你要核对的代码行为"
+            ></textarea>
+            <div class="composer-footer">
+              <span id="handoff-note"></span
+              ><button class="send">发送 ↵</button>
+            </div>
+          </form>
+        </section>
+      </main>
+      <aside class="context">
+        <div class="context-header">任务上下文</div>
+        <div class="context-body">
+          <button class="action" id="register">＋ 登记本地仓库</button>
+          <section class="context-section">
+            <h2>状态</h2>
+            <div class="status-card">
+              <span class="status-dot"></span
+              ><strong id="status">暂无任务</strong>
+            </div>
+          </section>
+          <section class="context-section">
+            <h2>固定版本</h2>
+            <div class="mono" id="commit">—</div>
+          </section>
+          <section class="context-section">
+            <h2>操作</h2>
+            <div id="task-actions"></div>
+          </section>
+          <section class="context-section">
+            <h2>运行轨迹</h2>
+            <div class="event-list" id="events"></div>
+          </section>
+        </div>
+      </aside>
+    </div>
+    <dialog id="dialog">
+      <form id="dialog-form" method="dialog" class="dialog">
+        <h2 id="dialog-title"></h2>
+        <div id="dialog-body"></div>
+        <div class="dialog-actions">
+          <button id="close-dialog" type="button">关闭</button
+          ><button id="dialog-submit" type="submit">确认</button>
+        </div>
+      </form>
+    </dialog>
+    <div id="error" role="alert" hidden></div>
+    <script type="module" src="/assets/app.js"></script>
+  </body>
+</html>
