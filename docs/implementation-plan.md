@@ -1,10 +1,19 @@
-# MVP 开发计划
+# 实施与验收
 
-1. 初始化 TypeScript、Fastify、SQLite 和 Pi SDK 运行环境。
-2. 实现仓库登记、commit 解析、Worktree 创建和 diff 读取。
-3. 实现 SQLite 状态、任务、Run、事件、记忆和回执表。
-4. 接入 Pi Agent SDK fixture provider，完成筑码工具循环。
-5. 加入补丁授权、测试命令白名单和任务级 Sandbox 适配器。
-6. 完成 SSE 事件流和 OpenDot 风格的三栏工作台。
-7. 增加单元测试和一个固定仓库回归任务。
-8. 每完成一个功能点创建 Git commit，commit message 使用 `feat:`、`test:`、`docs:` 或 `fix:` 前缀。
+- 初始化独立 Git 仓库和 Node 24 TypeScript 工具链。
+- 增加 SQLite 记录、固定版本的 Git 读取和任务分支。
+- 接入 Pi Agent Core，完成筑码与复盘共享运行协议、记忆、事件和审核。
+- 完成参考 OpenDot 三栏布局的本地工作台。
+- 用独立 Git 夹具覆盖固定提交查证、交接、写授权、补丁、容器测试和用户审核提交。
+
+`npm test` 在每次运行时生成独立仓库，通过 API 驱动两类 Dot。验收检查重复创建与运行、证据提交绑定、事件续读、记忆审核与撤销、越界路径、过期审核、重复 commit，以及原分支不被推进。
+
+设置 `PERSONAL_DOT_TEST_IMAGE` 后，同一个测试使用真实 Docker。夹具检查修改后的行为，并检查容器未获得 Git 元数据、宿主 Docker Socket 或外部网络接口。上线真实 Provider 前需再用自己的模型连接做语义检查。
+
+后续按实际使用需求增加多文件事务补丁、通用项目测试配置、异常崩溃后对账和清理、会话压缩、团队和分布式任务。
+
+## 本机验收记录
+
+- TypeScript 构建及前端 JavaScript 语法检查通过。
+- 筑码与复盘的 API 回归在测试替身和真实 Docker 下均通过。真实容器执行两项夹具测试，确认常量更新与隔离边界。审核后创建任务分支上的提交。
+- 浏览器中完成仓库登记、源码查证、刷新恢复和从筑码向复盘交接。真实模型的语义质量需要用实际 Provider 单独验收。

@@ -1,88 +1,72 @@
 # MVP 技术契约
 
-## 核心实体
+## 数据与版本
 
-```ts
-type TaskStatus =
-  | "created"
-  | "planning"
-  | "executing"
-  | "verifying"
-  | "awaiting_user"
-  | "ready_for_review"
-  | "completed"
-  | "failed"
-  | "cancelled";
+| 实体       | 标识与约束                                                                                    |
+| ---------- | --------------------------------------------------------------------------------------------- |
+| Repository | UUID、规范仓库路径、显示名、默认引用                                                          |
+| Task       | UUID、Dot、`inspect/edit/review`、输入、仓库、固定 commit、写入范围、可选 Worktree 和交接来源 |
+| Run        | UUID、任务、配置摘要、状态、启动时间和停止原因                                                |
+| Receipt    | Run、结论、证据、缺口、可选复盘反馈、当前 diff 摘要与 Sandbox 回执                            |
+| Memory     | UUID、作用域、来源、内容摘要、状态、版本、可选替代目标                                        |
+| Operation  | 幂等键、请求摘要、资源 ID、`running/done/unknown` 与回执                                      |
 
-type Task = {
-  id: string;
-  dotID: "zhuma" | string;
-  repositoryID: string;
-  baseCommitSha: string;
-  allowedPaths: string[];
-  worktreePath: string;
-  prompt: string;
-  status: TaskStatus;
-  writeAuthorized: boolean;
-  createdAt: string;
-  updatedAt: string;
-};
+SQLite `user_version=1`。任务保存当前回执，事件流保留此前各轮结束时的回执。同一提交内源码证据使用 `evidenceID/path/startLine/endLine/commitSha/contentDigest`。程序验证证据来自本轮工具读取，结论是否得到片段支持仍由用户判断。
 
-type MemoryEntry = {
-  id: string;
-  kind: "task_fact" | "user_preference" | "code_fact";
-  content: string;
-  scope: "task" | "project" | "repository" | "user";
-  sourceRefs: string[];
-  status: "candidate" | "active" | "superseded" | "revoked";
-  version: number;
-  contentDigest: string;
-};
+## 状态转移
 
-type Receipt = {
-  taskID: string;
-  runID: string;
-  status: "complete" | "blocked" | "failed";
-  conclusion: string;
-  citations: Array<{
-    path: string;
-    startLine: number;
-    endLine: number;
-    commitSha: string;
-    contentDigest: string;
-  }>;
-  gaps: string[];
-};
-```
+| 当前状态                                     | 条件                                   | 下一状态           |
+| -------------------------------------------- | -------------------------------------- | ------------------ |
+| created / awaiting_user / failed / cancelled | 用户启动，修改任务已有授权             | planning           |
+| planning                                     | Pi 配置与工具准备                      | executing          |
+| executing                                    | 调用固定测试                           | verifying          |
+| verifying                                    | 获得容器回执                           | executing          |
+| executing                                    | 查证或复盘产物已验证                   | completed          |
+| executing                                    | 有修改且当前 diff 的容器测试通过       | ready_for_review   |
+| executing                                    | 缺证据、授权、结果或测试不通过         | awaiting_user      |
+| planning / executing / verifying             | 运行出错、预算耗尽或取消               | failed / cancelled |
+| ready_for_review                             | 实时 diff 与测试回执仍对应用户审核内容 | completed          |
 
-## 工具
+单任务同时运行一个 Run。服务重启把未结束 Run 标记为中断，并让任务等待用户处理。单 Run 最多 8 次模型调用、16 次工具调用、约 24,000 计量 Token、90 秒和 3 次单文件替换。累计用量按 Provider 返回数据计费式统计。当前轮按限制中止，用户继续会创建新的 Run。
 
-`search_repo` 接收仓库相对路径、查询字符串和结果数量，返回匹配路径、行号和上下文。
+## 工具协议
 
-`read_repo_lines` 接收仓库相对路径、起止行号和期望 commit，返回文本和摘要。
+| 工具               | 参数                                       | 返回                                        |
+| ------------------ | ------------------------------------------ | ------------------------------------------- |
+| list_repo_files    | `prefix?, offset?`                         | 文件页、总数量、下一页游标                  |
+| search_repo        | `query, path?`                             | 固定版本中的路径、行号与匹配文字            |
+| read_repo_lines    | `path, startLine, endLine`                 | 片段、证据 ID、所在提交和摘要               |
+| record_evidence    | `claims[{conclusion,evidenceIDs}], gaps[]` | 通过当前读取集校验后接收结论                |
+| record_review      | `quote, feedback, practice`                | 校验引用位于任务原文后接收结果              |
+| read_worktree_file | `path`                                     | 当前内容和文件摘要                          |
+| apply_patch        | `path, expectedDigest, content`            | 单个现有文件的前后摘要，摘要冲突则暂停      |
+| get_diff           | 空对象                                     | 有界 diff                                   |
+| run_command        | `command: "test"`                          | 测试 ID、结果、输出、镜像、时间和 diff 摘要 |
+| search_memory      | `query`                                    | 当前任务可用的已确认记忆，最多 5 条         |
+| ask_user           | `question`                                 | 等待补充输入                                |
 
-`apply_patch` 接收仓库相对路径、完整新内容和旧文件摘要。后端校验任务授权、允许路径和旧摘要后写入 Worktree。
+## HTTP 与事件
 
-`run_command` 只接受 `test` profile 允许的命令名称。MVP 允许 `typecheck` 和 `test` 两个命令，返回退出码、日志和产物清单。
+| 请求                                     | 用途                                             |
+| ---------------------------------------- | ------------------------------------------------ |
+| GET /api/bootstrap                       | 当前模型、仓库与任务                             |
+| POST /api/repositories                   | 登记本机仓库并解析引用                           |
+| POST /api/tasks                          | 创建指定模式的任务，可关联已完成的互补 Dot 任务  |
+| GET /api/tasks/:id                       | 任务、当前 Run 和回执                            |
+| POST /api/tasks/:id/authorize            | 对当前新建的修改任务授权                         |
+| POST /api/tasks/:id/runs                 | 启动，或携带可选的 `answer` 继续                 |
+| POST /api/tasks/:id/cancel               | 取消活跃运行                                     |
+| GET /api/tasks/:id/diff                  | 获取审核用 diff 和摘要                           |
+| POST /api/tasks/:id/commit               | `message/diffDigest/testRunID`，创建本地任务提交 |
+| GET /api/tasks/:id/events                | 用 `after` 读取已落库事件                        |
+| GET /api/tasks/:id/stream                | SSE，支持 `Last-Event-ID`                        |
+| GET /api/operations/:id                  | 查操作状态或原回执                               |
+| GET /api/memories                        | 查看记忆                                         |
+| POST /api/memories                       | 建立记忆候选，可指定被替代版本                   |
+| POST /api/memories/:id/approve 或 revoke | 审核、替代或撤销                                 |
 
-`search_memory` 接收作用域和关键词，只返回 active 且有来源的记忆。
+POST 使用 JSON 和 `Idempotency-Key`。同键同请求复用结果。同键不同请求返回 409。中断后未知写操作停在 `unknown` 供本机核对。
 
-## API
+## 沙箱配置
 
-```text
-GET  /api/bootstrap
-POST /api/repositories
-GET  /api/repositories
-POST /api/tasks
-GET  /api/tasks
-GET  /api/tasks/:taskID
-POST /api/tasks/:taskID/runs
-POST /api/tasks/:taskID/authorize
-POST /api/tasks/:taskID/commit
-POST /api/tasks/:taskID/cancel
-GET  /api/tasks/:taskID/events
-GET  /api/tasks/:taskID/stream
-GET  /api/tasks/:taskID/diff
-```
-
-所有写请求使用 `operationID`。重试先查询已有操作回执，再决定是否执行。
+`test` 档使用镜像摘要、固定命令、无网络，限制 1 CPU、512 MiB 内存、64 个进程、256 个文件描述符和 60 秒。只读挂载临时输入，日志保留为有界文本。当前执行代码的范围是每次任务的测试副本。Git 登记用于用户自己信任的本地仓库。
