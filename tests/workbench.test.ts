@@ -87,6 +87,20 @@ test(
         5,
       );
       assert.equal(match?.path, "answer.mjs");
+      const greeting = (
+        await post("/api/tasks", { mode: "review", prompt: "你是谁？" })
+      ).json() as Task;
+      const greetingUrl = "/api/tasks/" + greeting.id;
+      assert.equal((await post(greetingUrl + "/runs", {})).statusCode, 202);
+      const greetingDone = await wait(greeting);
+      assert.equal(greetingDone.status, "completed");
+      assert.deepEqual(greetingDone.receipt?.gaps, []);
+      assert.match(greetingDone.receipt?.conclusion ?? "", /我是复盘 Dot/);
+      const greetingEvents = (await get(greetingUrl + "/events")).json();
+      assert.deepEqual(
+        greetingEvents.slice(-2).map((event: { type: string }) => event.type),
+        ["assistant", "run_stopped"],
+      );
       const review = (
         await post("/api/tasks", {
           mode: "review",

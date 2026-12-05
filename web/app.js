@@ -233,6 +233,13 @@ async function openTask(taskID) {
   const stream = new EventSource("/api/tasks/" + taskID + "/stream");
   state.stream = stream;
   const partial = new Map();
+  const assistantText = new Map();
+  let waiting;
+  function clearWaiting(runID) {
+    if (waiting?.runID !== runID) return;
+    waiting.node.remove();
+    waiting = undefined;
+  }
   stream.onmessage = (message) => {
     if (
       state.generation !== generation ||
@@ -253,9 +260,23 @@ async function openTask(taskID) {
       if ($("events").children.length > 30)
         $("events").lastElementChild.remove();
     }
-    if (event.type === "run_started" && event.data.answer)
-      section("你", event.data.answer);
+    if (event.type === "run_started") {
+      if (event.data.answer) section("你", event.data.answer);
+      if (
+        event.runID === state.task.runID &&
+        ["planning", "executing", "verifying"].includes(state.task.status)
+      ) {
+        const node = section(
+          state.dot === "review" ? "复盘" : "筑码",
+          "正在等待模型回复…",
+        );
+        node.classList.add("message-waiting");
+        node.setAttribute("role", "status");
+        waiting = { node, runID: event.runID };
+      }
+    }
     if (event.type === "text_delta") {
+      clearWaiting(event.runID);
       if (!partial.has(event.runID))
         partial.set(
           event.runID,
@@ -265,14 +286,27 @@ async function openTask(taskID) {
       partial.get(event.runID).textContent += event.data.delta;
     }
     if (event.type === "assistant") {
+      clearWaiting(event.runID);
       const node =
         partial.get(event.runID) ??
         section(state.dot === "review" ? "复盘" : "筑码", "").lastElementChild;
       node.textContent = event.data.text;
+      assistantText.set(event.runID, event.data.text);
       partial.delete(event.runID);
     }
     if (event.type === "run_stopped") {
-      renderReceipt(event.data.receipt);
+      clearWaiting(event.runID);
+      const receipt = event.data.receipt;
+      if (
+        event.data.status !== "completed" ||
+        receipt?.conclusion !== assistantText.get(event.runID) ||
+        receipt?.review ||
+        receipt?.test ||
+        receipt?.citations?.length ||
+        receipt?.gaps?.length
+      )
+        renderReceipt(receipt);
+      assistantText.delete(event.runID);
       api("/api/tasks/" + taskID)
         .then(({ task }) => {
           if (state.generation === generation) applyTask(task);

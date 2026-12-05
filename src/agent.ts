@@ -165,6 +165,26 @@ export class DotRuntime {
       });
     };
 
+    const greeting = task.prompt
+      .trim()
+      .replace(/[\s，。！？,.!?]+/g, "")
+      .toLowerCase();
+    if (
+      task.mode === "review" &&
+      !task.handoffFrom &&
+      !answer?.trim() &&
+      /^(?:你好|您好|嗨|hello|hi|你是谁|您是谁|你是什么|你能做什么|你可以做什么|介绍一下你自己|whoareyou|whatcanyoudo)$/.test(greeting)
+    ) {
+      const text = "我是复盘 Dot。你可以把面试问答发给我，我会引用原话给出点评，再出一道题帮你复练。";
+      event("assistant", { text });
+      return finish("completed", {
+        runID: run.id,
+        conclusion: text,
+        citations: [],
+        gaps: [],
+      });
+    }
+
     const tools: AgentTool<any>[] = [
       tool(
         "search_memory",

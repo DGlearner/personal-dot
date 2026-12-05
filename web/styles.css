@@ -209,6 +209,9 @@ body {
   color: #8b95a8;
   margin-bottom: 7px;
 }
+.message-waiting .bubble {
+  color: #a3adc1;
+}
 .message.user .bubble {
   background: #202733;
   border: 1px solid #2d3544;
