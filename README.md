@@ -26,13 +26,17 @@ npm run demo:repo
 
 ## 使用模型
 
-默认的演示 Provider 用固定逻辑跑通工具和任务流程。要让筑码实际分析你提出的问题，在项目根目录的 `.env` 中设置 `PERSONAL_DOT_MODEL_URL`、`PERSONAL_DOT_MODEL` 和 `PERSONAL_DOT_API_KEY`，然后重启服务。Provider 需兼容 OpenAI Chat Completions 的流式工具调用。模型通过工具读取的授权片段会发送给配置的 Provider。
+在项目根目录将 `.env.example` 复制为 `.env`，填入接口的 Base URL 和 API Key，再重启服务。Base URL 通常以 `/v1` 结尾。接口类型可选 `openai-responses` 或 `openai-completions`，并需支持流式工具调用。模型通过工具读取的授权片段会发送给所配置的服务。
 
 ```dotenv
+PERSONAL_DOT_MODEL_API=openai-responses
 PERSONAL_DOT_MODEL_URL=https://your-provider.example/v1
-PERSONAL_DOT_MODEL=your-model
 PERSONAL_DOT_API_KEY=your-key
+PERSONAL_DOT_MODEL=gpt-6.1-sol
+PERSONAL_DOT_REASONING_EFFORT=medium
 ```
+
+接口地址和 API Key 均为空时，工作台进入演示模式。推理等级留空时默认为 `off`。
 
 `npm test` 默认用测试替身验证流程。将 `PERSONAL_DOT_TEST_IMAGE` 设为上述镜像摘要后执行同一命令，即通过真实 Docker 验证测试、隔离和提交。
 

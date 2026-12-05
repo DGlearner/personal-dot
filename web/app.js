@@ -129,7 +129,11 @@ function draft(id = state.dot) {
 }
 async function bootstrap() {
   const data = await api("/api/bootstrap");
-  $("model").textContent = data.model ? "Pi · " + data.model : "演示模式";
+  $("model").textContent = data.model
+    ? ["Pi", data.model, data.thinkingLevel === "off" ? null : data.thinkingLevel]
+        .filter(Boolean)
+        .join(" · ")
+    : "演示模式";
   const chosen = $("repo").value;
   $("repo").replaceChildren(
     new Option("选择仓库", ""),

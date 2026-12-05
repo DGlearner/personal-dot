@@ -6,11 +6,16 @@ import {
   type Model,
   type ToolCall,
 } from "@earendil-works/pi-ai";
-import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
-import type { StreamFn } from "@earendil-works/pi-agent-core";
+import { streamSimple as streamCompletions } from "@earendil-works/pi-ai/api/openai-completions";
+import { streamSimple as streamResponses } from "@earendil-works/pi-ai/api/openai-responses";
+import type { StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Task } from "./types.js";
 
-export type PiModel = { model: Model<Api>; streamFn: StreamFn };
+export type PiModel = {
+  model: Model<Api>;
+  streamFn: StreamFn;
+  thinkingLevel?: ThinkingLevel;
+};
 
 export function fixtureModel(task: Task): PiModel {
   const model = makeModel("personal-dot-fixture", "https://fixture.invalid");
@@ -134,15 +139,26 @@ function makeModel(
   };
 }
 
-export function configuredModel(): PiModel | undefined {
-  const modelID = process.env.PERSONAL_DOT_MODEL;
-  const endpoint = process.env.PERSONAL_DOT_MODEL_URL;
-  const apiKey = process.env.PERSONAL_DOT_API_KEY;
-  if (!modelID && !endpoint && !apiKey) return;
+const thinkingLevels: readonly ThinkingLevel[] = [
+  "off", "minimal", "low", "medium", "high", "xhigh", "max",
+];
+
+export function configuredModel(env = process.env): PiModel | undefined {
+  const modelID = env.PERSONAL_DOT_MODEL?.trim();
+  const endpoint = env.PERSONAL_DOT_MODEL_URL?.trim();
+  const apiKey = env.PERSONAL_DOT_API_KEY?.trim();
+  if (!endpoint && !apiKey) return;
   if (!modelID || !endpoint || !apiKey)
     throw new Error("MODEL_CONFIG_INCOMPLETE");
-  const url = new URL(endpoint);
+  const api = env.PERSONAL_DOT_MODEL_API?.trim() || "openai-completions";
+  if (api !== "openai-completions" && api !== "openai-responses")
+    throw new Error("MODEL_API_INVALID");
+  const requestedEffort = env.PERSONAL_DOT_REASONING_EFFORT?.trim() || "off";
+  const thinkingLevel = thinkingLevels.find((level) => level === requestedEffort);
+  if (!thinkingLevel) throw new Error("MODEL_REASONING_EFFORT_INVALID");
+  const url = URL.parse(endpoint);
   if (
+    !url ||
     url.username ||
     url.password ||
     url.search ||
@@ -154,14 +170,24 @@ export function configuredModel(): PiModel | undefined {
     )
   )
     throw new Error("MODEL_URL_INVALID");
-  const model = makeModel(modelID, url.href.replace(/\/$/, ""));
+  const baseModel = {
+    ...makeModel(modelID, url.href.replace(/\/$/, "")),
+    reasoning: thinkingLevel !== "off",
+  };
+  const streamFn: StreamFn = (_model, context, options) => {
+    const streamOptions = {
+      ...options,
+      apiKey,
+      reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
+      maxTokens: Math.min(options?.maxTokens ?? 2048, 2048),
+    };
+    if (api === "openai-responses")
+      return streamResponses({ ...baseModel, api }, context, streamOptions);
+    return streamCompletions(baseModel, context, streamOptions);
+  };
   return {
-    model,
-    streamFn: (_model, context, options) =>
-      streamSimple(model, context, {
-        ...options,
-        apiKey,
-        maxTokens: Math.min(options?.maxTokens ?? 2048, 2048),
-      }),
+    model: { ...baseModel, api },
+    thinkingLevel,
+    streamFn,
   };
 }
