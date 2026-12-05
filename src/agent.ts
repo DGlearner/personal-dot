@@ -88,6 +88,7 @@ export class DotRuntime {
       configuration: digest({
         model: provider.model.id,
         endpoint: provider.model.baseUrl,
+        thinkingLevel: provider.thinkingLevel ?? "off",
         budget,
         dot: task.dotID,
         version: 1,
@@ -420,7 +421,7 @@ export class DotRuntime {
     const loop = new Agent({
       initialState: {
         model: provider.model,
-        thinkingLevel: "off",
+        thinkingLevel: provider.thinkingLevel ?? "off",
         tools,
         systemPrompt:
           task.dotID === "review"

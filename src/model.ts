@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import {
   createAssistantMessageEventStream,
   getCurrentTools,
@@ -6,11 +9,16 @@ import {
   type Model,
   type ToolCall,
 } from "@earendil-works/pi-ai";
-import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
+import { streamSimple as streamCompletions } from "@earendil-works/pi-ai/api/openai-completions";
+import { streamSimple as streamResponses } from "@earendil-works/pi-ai/api/openai-responses";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { Task } from "./types.js";
 
-export type PiModel = { model: Model<Api>; streamFn: StreamFn };
+export type PiModel = {
+  model: Model<Api>;
+  streamFn: StreamFn;
+  thinkingLevel?: "medium";
+};
 
 export function fixtureModel(task: Task): PiModel {
   const model = makeModel("personal-dot-fixture", "https://fixture.invalid");
@@ -134,13 +142,7 @@ function makeModel(
   };
 }
 
-export function configuredModel(): PiModel | undefined {
-  const modelID = process.env.PERSONAL_DOT_MODEL;
-  const endpoint = process.env.PERSONAL_DOT_MODEL_URL;
-  const apiKey = process.env.PERSONAL_DOT_API_KEY;
-  if (!modelID && !endpoint && !apiKey) return;
-  if (!modelID || !endpoint || !apiKey)
-    throw new Error("MODEL_CONFIG_INCOMPLETE");
+function modelUrl(endpoint: string): string {
   const url = new URL(endpoint);
   if (
     url.username ||
@@ -154,11 +156,81 @@ export function configuredModel(): PiModel | undefined {
     )
   )
     throw new Error("MODEL_URL_INVALID");
-  const model = makeModel(modelID, url.href.replace(/\/$/, ""));
+  return url.href.replace(/\/$/, "");
+}
+
+function codexModel(modelID: string, env: NodeJS.ProcessEnv): PiModel {
+  const root = env.CODEX_HOME || join(homedir(), ".codex");
+  const config = readFileSync(join(root, "config.toml"), "utf8");
+  const sections = new Map<string, Map<string, string>>();
+  let section = "";
+  for (const line of config.split(/\r?\n/)) {
+    const header = line.match(/^\s*\[([^\]]+)\]\s*(?:#.*)?$/);
+    if (header) {
+      section = header[1]!;
+      continue;
+    }
+    const field = line.match(
+      /^\s*(model_provider|base_url|wire_api|env_key|requires_openai_auth)\s*=\s*(?:"([^"\\]*)"|'([^']*)'|(true|false))\s*(?:#.*)?$/,
+    );
+    if (!field) continue;
+    const values = sections.get(section) ?? new Map<string, string>();
+    values.set(field[1]!, (field[2] ?? field[3] ?? field[4])!);
+    sections.set(section, values);
+  }
+  const providerID = sections.get("")?.get("model_provider");
+  const provider = sections.get(`model_providers.${providerID}`);
+  const endpoint = provider?.get("base_url");
+  if (!endpoint || provider?.get("wire_api") !== "responses")
+    throw new Error("CODEX_RESPONSES_PROVIDER_REQUIRED");
+  const baseUrl = modelUrl(endpoint);
+
+  const envKey = provider.get("env_key");
+  let apiKey = envKey ? env[envKey]?.trim() : undefined;
+  if (!apiKey && provider.get("requires_openai_auth") === "true") {
+    let auth: { OPENAI_API_KEY?: unknown };
+    try {
+      auth = JSON.parse(readFileSync(join(root, "auth.json"), "utf8"));
+    } catch {
+      throw new Error("CODEX_AUTH_UNAVAILABLE");
+    }
+    if (typeof auth?.OPENAI_API_KEY === "string")
+      apiKey = auth.OPENAI_API_KEY.trim();
+  }
+  if (!apiKey) throw new Error("CODEX_API_KEY_REQUIRED");
+  const model: Model<"openai-responses"> = {
+    ...makeModel(modelID, baseUrl),
+    api: "openai-responses",
+    provider: "personal-dot-codex",
+    reasoning: true,
+  };
+  const thinkingLevel = "medium";
+  return {
+    model,
+    thinkingLevel,
+    streamFn: (_model, context, options) =>
+      streamResponses(model, context, {
+        ...options,
+        apiKey,
+        reasoning: thinkingLevel,
+      }),
+  };
+}
+
+export function configuredModel(env = process.env): PiModel | undefined {
+  const modelID = env.PERSONAL_DOT_MODEL;
+  if (env.PERSONAL_DOT_MODEL_SOURCE === "codex")
+    return codexModel(modelID || "gpt-6.1-sol", env);
+  const endpoint = env.PERSONAL_DOT_MODEL_URL;
+  const apiKey = env.PERSONAL_DOT_API_KEY;
+  if (!modelID && !endpoint && !apiKey) return;
+  if (!modelID || !endpoint || !apiKey)
+    throw new Error("MODEL_CONFIG_INCOMPLETE");
+  const model = makeModel(modelID, modelUrl(endpoint));
   return {
     model,
     streamFn: (_model, context, options) =>
-      streamSimple(model, context, {
+      streamCompletions(model, context, {
         ...options,
         apiKey,
         maxTokens: Math.min(options?.maxTokens ?? 2048, 2048),

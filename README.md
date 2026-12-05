@@ -26,6 +26,13 @@ npm run demo:repo
 
 ## 使用模型
 
+使用本机 Codex 的 Responses Provider 时，在 `.env` 中设置以下两项并重启服务。工作台读取 Codex 当前 Provider 的地址和 API Key，将该密钥用于对应接口的认证，并以 `medium` 运行。
+
+```dotenv
+PERSONAL_DOT_MODEL_SOURCE=codex
+PERSONAL_DOT_MODEL=gpt-6.1-sol
+```
+
 默认的演示 Provider 用固定逻辑跑通工具和任务流程。要让筑码实际分析你提出的问题，在项目根目录的 `.env` 中设置 `PERSONAL_DOT_MODEL_URL`、`PERSONAL_DOT_MODEL` 和 `PERSONAL_DOT_API_KEY`，然后重启服务。Provider 需兼容 OpenAI Chat Completions 的流式工具调用。模型通过工具读取的授权片段会发送给配置的 Provider。
 
 ```dotenv
