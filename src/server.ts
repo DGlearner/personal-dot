@@ -147,7 +147,6 @@ export function createApp(options: {
 
   app.get("/api/bootstrap", async () => ({
     model: model?.model.id ?? null,
-    thinkingLevel: model?.thinkingLevel ?? null,
     mode: model ? "live" : "fixture",
     repositories: store.list<Repository>("repository"),
     tasks: store.list<Task>("task"),
