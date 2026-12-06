@@ -10,91 +10,225 @@
     <div class="shell">
       <aside class="rail">
         <div class="brand"><span class="brand-mark">✦</span> Personal Dot</div>
-        <button class="primary" id="new-task">＋ 新建任务</button>
-        <div class="rail-label">DOTS</div>
+        <div class="rail-search-actions">
+          <button class="nav" id="open-search" type="button" aria-haspopup="dialog"
+            title="搜索 Dot / 会话">
+            <span class="search-icon" aria-hidden="true"></span>搜索
+          </button>
+          <button class="nav" id="create-assistant" type="button" aria-haspopup="dialog"
+            aria-label="新建 Dot 或群聊" title="新建 Dot / 群聊">＋</button>
+        </div>
+        <div class="rail-label">群聊</div>
+        <button class="nav room-link" id="room" type="button">
+          <span class="dot-icon room-icon">群</span><strong>协作群</strong>
+        </button>
+        <div id="custom-groups" class="rail-entries"></div>
+        <div class="rail-label">Dot</div>
         <button class="dot active" data-dot="zhuma">
-          <span class="dot-icon">筑</span
+          <span class="dot-icon bot-icon bot-zhuma" aria-hidden="true"></span
           ><span><strong>筑码</strong><small>源码查证与修改</small></span>
         </button>
         <button class="dot" data-dot="review">
-          <span class="dot-icon muted">复</span
+          <span class="dot-icon bot-icon bot-review" aria-hidden="true"></span
           ><span><strong>复盘</strong><small>面试复练</small></span>
         </button>
-        <div class="rail-label">任务记录</div>
-        <nav id="tasks" aria-label="任务记录"></nav>
-        <button class="nav" id="memories">◇ 记忆库</button>
+        <div id="custom-dots" class="rail-entries"></div>
+        <div id="dot-sessions">
+          <div class="session-list-heading">
+            <div class="rail-label">会话</div>
+            <button class="primary" id="new-task" type="button">＋ 新建会话</button>
+          </div>
+          <nav id="tasks" aria-label="当前 Dot 的会话" hidden></nav>
+        </div>
         <div class="rail-footer">
-          <span class="status-dot"></span> 本地工作区
+          <div class="rail-status"><span class="status-dot"></span> 本地工作区</div>
+          <button class="nav" id="memories" type="button">◇ 工作区记忆</button>
+          <button class="nav" id="profile-settings" type="button">
+            <span class="profile-icon" id="profile-icon" aria-hidden="true">人</span>
+            <span class="profile-label">
+              <strong id="profile-name" hidden></strong>
+              <span>个人设置</span>
+            </span>
+          </button>
         </div>
       </aside>
-      <main class="main">
-        <header class="topbar">
-          <div>
-            <div class="eyebrow" id="eyebrow">个人工作台</div>
-            <h1 id="title">筑码 · 全栈开发</h1>
+      <main class="main" id="conversation-page" hidden>
+        <header class="topbar conversation-topbar">
+          <div class="session-heading">
+            <span id="session-avatar" hidden></span>
+            <div class="session-heading-text">
+              <div class="session-title-row">
+                <h1 id="title">筑码</h1>
+                <span id="session-name" hidden></span>
+              </div>
+              <p id="eyebrow">单独会话</p>
+              <p id="session-summary" aria-live="polite" hidden></p>
+            </div>
           </div>
           <div class="top-actions">
-            <span class="model-chip" id="model">正在连接</span
-            ><a class="icon-button" href="/" aria-label="刷新工作台">↻</a>
+            <span class="model-chip" id="model">正在连接</span>
+            <span id="session-status" role="status" hidden></span>
+            <button class="icon-button" id="show-task-actions" type="button" aria-controls="task-context"
+              aria-expanded="false" hidden>任务配置</button>
+            <button class="icon-button" id="show-history" type="button">任务记录</button>
+            <button class="icon-button" id="toggle-dot-panel" type="button" aria-controls="task-context"
+              aria-expanded="false">面板</button>
           </div>
         </header>
         <section class="content">
           <div class="conversation" id="conversation" aria-live="polite"></div>
           <form id="compose" class="composer">
-            <div class="fields" id="code-fields">
-              <label
-                >任务<select id="mode">
-                  <option value="inspect">源码查证</option>
-                  <option value="edit">受控修改</option>
-                </select></label
-              >
-              <label>仓库<select id="repo"></select></label>
-              <label>版本<input id="ref" placeholder="HEAD" /></label>
-            </div>
-            <label id="paths-label" hidden
-              >允许修改的路径<input
-                id="paths"
-                placeholder="例如 src/app.ts, tests/app.test.ts"
-            /></label>
-            <label class="sr-only" for="prompt">任务内容</label>
-            <textarea
-              id="prompt"
-              required
-              placeholder="描述你要核对的代码行为"
-            ></textarea>
-            <div class="composer-footer">
-              <span id="handoff-note"></span
-              ><button class="send">发送 ↵</button>
+            <label id="recipient-field" hidden>
+              发给
+              <select id="recipient">
+                <option value="zhuma">筑码</option>
+                <option value="review">面试复盘</option>
+              </select>
+            </label>
+            <template id="resume-fields">
+              <label>经历类型<select id="resume-experience" required>
+                <option value="">请选择经历类型</option>
+                <option value="personal">个人项目</option>
+                <option value="internship">实习项目</option>
+              </select></label>
+              <div class="fields">
+                <label>项目名称<input id="resume-project" maxlength="160" placeholder="填写项目名称" /></label>
+                <label>目标岗位或 JD<input id="resume-target" maxlength="4000" placeholder="例如后端开发工程师" /></label>
+                <label>项目时间<input id="resume-period" maxlength="80" placeholder="例如 2026.02 – 2026.03" /></label>
+              </div>
+              <label>技术栈<input id="resume-stack" maxlength="1200" placeholder="例如 Spring Boot / Kafka / Redis" /></label>
+              <label>项目简介（可选）<textarea id="resume-summary" rows="2" maxlength="3000"
+                placeholder="项目用途、服务对象或要解决的问题"></textarea></label>
+              <label>本人贡献<textarea id="resume-contribution" rows="2" maxlength="8000"
+                placeholder="填写你亲自负责的事项、采取的动作和可验证的结果"></textarea></label>
+            </template>
+            <div class="composer-box">
+              <label class="sr-only" for="prompt">消息内容</label>
+              <textarea
+                id="prompt"
+                rows="2"
+                required
+                placeholder="向筑码提问，或交代一项代码任务"
+              ></textarea>
+              <div class="composer-footer">
+                <div class="composer-hints">
+                  <span id="handoff-note"></span>
+                  <div id="prompt-suggestions" role="group" aria-label="常见问题"></div>
+                </div>
+                <button class="send" id="send" type="submit">发送 ↵</button>
+              </div>
             </div>
           </form>
         </section>
       </main>
-      <aside class="context">
-        <div class="context-header">任务上下文</div>
-        <div class="context-body">
-          <button class="action" id="register">＋ 登记本地仓库</button>
-          <section class="context-section">
-            <h2>状态</h2>
-            <div class="status-card">
-              <span class="status-dot"></span
-              ><strong id="status">暂无任务</strong>
+      <main id="workspace-memory" class="workspace-memory" hidden aria-labelledby="workspace-title">
+        <div class="workspace-content workspace-library">
+          <header class="workspace-header">
+            <h1 id="workspace-title">工作区长期记忆</h1>
+            <div class="workspace-actions">
+              <button class="memory-button" id="shared-memories" type="button">通用记忆</button>
+              <button class="memory-button memory-primary" id="workspace-register" type="button" hidden>＋ 登记本地仓库</button>
             </div>
+          </header>
+          <div class="workspace-scope">
+            <span id="workspace-dot-badge" aria-hidden="true"></span>
+            <label for="workspace-select">当前工作区</label>
+            <select id="workspace-select">
+              <option value="zhuma">筑码 · 关联项目</option>
+              <option value="resume">简历 · 项目草稿</option>
+              <option value="review">面试复盘 · 面经</option>
+            </select>
+          </div>
+          <div class="workspace-toolbar">
+            <label class="sr-only" for="workspace-search">搜索当前工作区</label>
+            <input id="workspace-search" type="search" placeholder="搜索当前工作区…" disabled />
+            <div id="workspace-filters" role="group" aria-label="筛选记忆"></div>
+          </div>
+          <span id="workspace-feedback" class="sr-only" role="status"></span>
+          <div class="workspace-columns">
+            <div id="workspace-items" role="group" aria-label="记忆条目"></div>
+            <section id="workspace-detail" aria-label="记忆详情"></section>
+          </div>
+        </div>
+      </main>
+      <main id="profile-page" class="profile-page" hidden aria-labelledby="profile-title">
+        <header class="topbar">
+          <h1 id="profile-title">个人资料</h1>
+        </header>
+        <div class="workspace-content">
+          <form id="profile-form" class="workspace-card profile-form">
+            <label for="display-name">显示名称</label>
+            <input id="display-name" name="displayName" autocomplete="nickname"
+              placeholder="输入你想显示的名字" maxlength="60" required disabled />
+            <button class="action" id="save-profile" type="submit" disabled>保存</button>
+            <span id="profile-status" role="status"></span>
+          </form>
+        </div>
+      </main>
+      <aside class="context dot-panel" id="task-context" aria-labelledby="dot-panel-title" hidden>
+        <header class="context-header dot-panel-header">
+          <span id="dot-panel-avatar" aria-hidden="true"></span>
+          <strong id="dot-panel-title">Dot 面板</strong>
+          <button class="icon-button" id="close-dot-panel" type="button" aria-label="关闭 Dot 面板">×</button>
+        </header>
+        <div class="context-body">
+          <nav class="dot-panel-tabs" aria-label="Dot 面板内容">
+            <button type="button" data-panel-section="abilities" aria-controls="dot-abilities" aria-pressed="true">能力</button>
+            <button type="button" data-panel-section="task" aria-controls="dot-task" aria-pressed="false">当前任务</button>
+            <button type="button" data-panel-section="settings" aria-controls="dot-settings" aria-pressed="false">设置</button>
+          </nav>
+          <section id="dot-abilities" aria-label="能力">
+            <p id="dot-panel-role"></p>
+            <dl class="dot-panel-facts">
+              <dt>模型</dt><dd id="dot-panel-model"></dd>
+              <dt>技能（Skills）</dt><dd id="dot-panel-skills"></dd>
+              <dt id="dot-panel-builtin-label" hidden>内置能力</dt><dd id="dot-panel-builtin" hidden></dd>
+              <dt>外部连接（MCP）</dt><dd>未连接</dd>
+            </dl>
+            <section id="dot-review-memory" aria-labelledby="dot-review-memory-title" hidden>
+              <h2 id="dot-review-memory-title">已落盘面经</h2>
+              <p id="dot-review-memory-status" role="status"></p>
+              <ul id="dot-review-memory-list"></ul>
+            </section>
           </section>
-          <section class="context-section">
-            <h2>固定版本</h2>
-            <div class="mono" id="commit">—</div>
-          </section>
-          <section class="context-section">
-            <h2>操作</h2>
+          <section id="dot-task" aria-label="当前任务" hidden>
+            <div id="task-configuration">
+              <div class="fields" id="code-fields">
+                <label>仓库<select id="repo"></select></label>
+                <label>版本<input id="ref" placeholder="HEAD" /></label>
+                <label>查证目录<input id="read-scope" placeholder="留空查整个仓库" /></label>
+              </div>
+            </div>
+            <div class="status-card"><span class="status-dot"></span><strong id="status">暂无任务</strong></div>
             <div id="task-actions"></div>
+            <button class="action" id="register" type="button">＋ 登记仓库</button>
           </section>
-          <section class="context-section">
-            <h2>运行轨迹</h2>
-            <div class="event-list" id="events"></div>
+          <section id="dot-settings" aria-label="设置" hidden>
+            <form id="dot-settings-form">
+              <label for="dot-display-name">显示名称</label>
+              <input id="dot-display-name" required maxlength="48" />
+              <label for="dot-model-choice">模型</label>
+              <select id="dot-model-choice"></select>
+              <p class="dot-model-hint">模型设置从下一轮开始生效。</p>
+              <button class="primary" id="dot-settings-save" type="submit">保存设置</button>
+              <p id="dot-settings-status" role="status"></p>
+            </form>
           </section>
         </div>
       </aside>
     </div>
+    <dialog id="search-dialog" aria-labelledby="search-title">
+      <div class="dialog">
+        <header class="search-heading">
+          <h2 id="search-title">搜索</h2>
+          <button class="icon-button" id="close-search" type="button" aria-label="关闭搜索">×</button>
+        </header>
+        <label class="sr-only" for="session-query">会话名称或 Dot 名称</label>
+        <input id="session-query" type="search" placeholder="输入会话名称或 Dot 名称"
+          maxlength="200" aria-controls="session-results" autofocus />
+        <div id="session-results" aria-label="搜索结果"></div>
+      </div>
+    </dialog>
     <dialog id="dialog">
       <form id="dialog-form" method="dialog" class="dialog">
         <h2 id="dialog-title"></h2>

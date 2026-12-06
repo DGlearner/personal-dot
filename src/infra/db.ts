@@ -1,0 +1,239 @@
+import { mkdirSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type { InterviewReview, Operation, ReviewCandidate, Run, Task } from "../types.js";
+import { json, now } from "../utils.js";
+import { withInterviewReviewFormat } from "../agents/interview-review/format-review.js";
+
+export class Store {
+  completedReceipt(taskID: string, runID: string, includePartial = false): import("../types.js").Receipt | undefined {
+    const row = this.db.prepare(`
+      SELECT json_extract(data, '$.data.receipt') AS receipt FROM timeline
+      WHERE task = ? AND json_extract(data, '$.runID') = ?
+        AND json_extract(data, '$.type') = 'run_stopped'
+        AND (json_extract(data, '$.data.status') = 'completed'
+          OR (? = 1 AND json_extract(data, '$.data.status') = 'awaiting_user'))
+      ORDER BY seq DESC LIMIT 1
+    `).get(taskID, runID, Number(includePartial));
+    return typeof row?.receipt === "string" ? JSON.parse(row.receipt) : undefined;
+  }
+  readonly db: DatabaseSync;
+  constructor(path = resolve(".runtime/personal-dot.sqlite")) {
+    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
+    this.db = new DatabaseSync(path);
+    this.db.exec(`
+      PRAGMA journal_mode=WAL;
+      CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(kind,id));
+      CREATE TABLE IF NOT EXISTS timeline (seq INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS timeline_task_seq ON timeline(task,seq);
+      PRAGMA user_version=1;
+    `);
+  }
+
+  transaction<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  put<T extends { id: string }>(kind: string, item: T): T {
+    this.db
+      .prepare(
+        "INSERT INTO records VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data",
+      )
+      .run(kind, item.id, json(item));
+    return item;
+  }
+
+  get<T>(kind: string, id: string): T | undefined {
+    const row = this.db
+      .prepare("SELECT data FROM records WHERE kind=? AND id=?")
+      .get(kind, id);
+    return row && (JSON.parse(String(row.data)) as T);
+  }
+
+  require<T>(kind: string, id: string): T {
+    const item = this.get<T>(kind, id);
+    if (!item) throw new Error("NOT_FOUND");
+    return item;
+  }
+
+  list<T>(kind: string): T[] {
+    return this.db
+      .prepare("SELECT data FROM records WHERE kind=? ORDER BY rowid DESC")
+      .all(kind)
+      .map((row) => JSON.parse(String(row.data)) as T);
+  }
+
+  listConversations(query = "") {
+    const search = query.trim();
+    const rows = this.db.prepare(`
+      SELECT records.data, COALESCE(
+        json_extract(latest.data, '$.createdAt'),
+        json_extract(records.data, '$.createdAt')
+      ) AS lastActiveAt
+      FROM records
+      LEFT JOIN timeline AS latest ON latest.seq = (
+        SELECT seq FROM timeline WHERE task = records.id ORDER BY seq DESC LIMIT 1
+      )
+      WHERE records.kind = 'task' AND (
+        ? = '' OR instr(lower(json_extract(records.data, '$.prompt')), lower(?)) > 0
+        OR instr(lower(json_extract(records.data, '$.title')), lower(?)) > 0
+        OR EXISTS (
+          SELECT 1 FROM timeline AS message
+          WHERE message.task = records.id AND instr(lower(CASE json_extract(message.data, '$.type')
+            WHEN 'run_started' THEN json_extract(message.data, '$.data.answer')
+            WHEN 'assistant' THEN json_extract(message.data, '$.data.text')
+            WHEN 'run_stopped' THEN json_extract(message.data, '$.data.receipt.conclusion')
+          END), lower(?)) > 0
+        )
+      )
+      ORDER BY lastActiveAt DESC, latest.seq DESC, records.rowid DESC
+      LIMIT ?
+    `).all(search, search, search, search, search ? 30 : -1);
+    return rows.map((row) => ({
+      ...(JSON.parse(String(row.data)) as Task),
+      lastActiveAt: typeof row.lastActiveAt === "string" ? row.lastActiveAt : undefined,
+    }));
+  }
+
+  task(id: string) {
+    return this.require<Task>("task", id);
+  }
+  saveTask(task: Task) {
+    return this.put("task", task);
+  }
+
+  event(taskID: string, runID: string | null, type: string, data: unknown) {
+    this.db
+      .prepare("INSERT INTO timeline(task,data) VALUES(?,?)")
+      .run(taskID, json({ taskID, runID, type, data, createdAt: now() }));
+  }
+
+  events(taskID: string, after: number) {
+    return this.db
+      .prepare(
+        "SELECT * FROM timeline WHERE task=? AND seq>? ORDER BY seq LIMIT 200",
+      )
+      .all(taskID, after)
+      .map((row) => {
+        const event = JSON.parse(String(row.data));
+        const review = event.type === "run_stopped" ? event.data?.receipt?.review : undefined;
+        if (review) event.data.receipt.review = withInterviewReviewFormat(review);
+        return { sequence: Number(row.seq), ...event };
+      });
+  }
+
+  recentUserInputs(taskID: string) {
+    const rows = this.db.prepare(`
+      SELECT json_extract(data, '$.data.answer') AS message
+      FROM timeline
+      WHERE task = ? AND json_extract(data, '$.type') = 'run_started'
+        AND json_type(data, '$.data.answer') = 'text'
+      ORDER BY seq DESC LIMIT 3
+    `).all(taskID);
+    return rows.reverse().map((row) => String(row.message));
+  }
+
+  conversationHistory(taskID: string, runID: string) {
+    const rows = this.db.prepare(
+      "SELECT data FROM timeline WHERE task = ? AND json_extract(data, '$.runID') != ? " +
+      "AND json_extract(data, '$.type') IN ('run_started','run_stopped') ORDER BY seq DESC LIMIT 24",
+    ).all(taskID, runID);
+    if (!rows.length) return [];
+    const task = this.task(taskID);
+    const history: { role: "user" | "assistant"; text: string; timestamp: number }[] = [];
+    if (rows.length < 24)
+      history.push({ role: "user", text: task.prompt, timestamp: Date.parse(task.createdAt) });
+    for (const row of rows.reverse()) {
+      const { type, data, createdAt } = JSON.parse(String(row.data));
+      if (data.revalidate) continue;
+      const text = type === "run_started" ? data.answer
+        : data.status === "completed" ? data.receipt?.conclusion : undefined;
+      if (typeof text === "string" && text.trim()) {
+        history.push({
+          role: type === "run_started" ? "user" : "assistant",
+          text,
+          timestamp: Date.parse(createdAt),
+        });
+      }
+    }
+    return history;
+  }
+
+  reviewCandidates(taskID?: string): ReviewCandidate[] {
+    const rows = this.db.prepare(`
+      SELECT timeline.data, json_extract(records.data, '$.prompt') AS prompt
+      FROM timeline
+      JOIN records ON records.kind = 'task' AND records.id = timeline.task
+      WHERE json_extract(records.data, '$.dotID') = 'review'
+        AND json_extract(timeline.data, '$.type') = 'run_stopped'
+        AND json_extract(timeline.data, '$.data.status') = 'completed'
+        AND json_type(timeline.data, '$.data.receipt.review') = 'object'
+        AND (? IS NULL OR timeline.task = ?)
+      ORDER BY timeline.seq DESC
+    `).all(taskID ?? null, taskID ?? null);
+    return rows.map((row) => {
+      const event = JSON.parse(String(row.data)) as {
+        taskID: string;
+        runID: string;
+        createdAt: string;
+        data: { receipt: { review: InterviewReview } };
+      };
+      const review = event.data.receipt.review;
+      // Prefer the question from this run, including when a session has several interviews.
+      const question = review.segments?.find(({ kind }) => kind === "question");
+      const title = review.summaryTitle || ((review.breakdown ? question?.analysis : question?.quote) ||
+        (review.breakdown ? question?.quote : undefined) ||
+        review.quote || String(row.prompt)).trim().split(/\r?\n/, 1)[0].slice(0, 100);
+      return { id: event.runID, taskID: event.taskID, title, review, reviewedAt: event.createdAt };
+    });
+  }
+
+  recentReviewReplies(taskID: string) {
+    const rows = this.db.prepare(
+      "SELECT data FROM timeline WHERE task = ? AND json_extract(data, '$.type') = 'run_stopped' " +
+      "AND json_extract(data, '$.data.status') = 'completed' ORDER BY seq DESC LIMIT 2",
+    ).all(taskID);
+    return rows.map(({ data }) => {
+      const event = JSON.parse(String(data)) as { runID: string; createdAt: string; data: { receipt: import("../types.js").Receipt } };
+      return { id: event.runID, reviewedAt: event.createdAt, conclusion: event.data.receipt.conclusion,
+        savedReviewID: event.data.receipt.savedReviewID };
+    });
+  }
+
+  recover() {
+    this.transaction(() => {
+      for (const operation of this.list<Operation>("operation")) {
+        if (operation.state === "running")
+          this.put("operation", { ...operation, state: "unknown" });
+      }
+      for (const task of this.list<Task>("task")) {
+        if (!["planning", "executing", "verifying"].includes(task.status))
+          continue;
+        this.saveTask({ ...task, status: "awaiting_user" });
+        const run = task.runID && this.get<Run>("run", task.runID);
+        if (run)
+          this.put("run", {
+            ...run,
+            status: "failed",
+            reason: "RUN_INTERRUPTED",
+          });
+        this.event(task.id, task.runID ?? null, "run_stopped", {
+          status: "awaiting_user",
+          reason: "RUN_INTERRUPTED",
+        });
+      }
+    });
+  }
+
+  close() {
+    this.db.close();
+  }
+}

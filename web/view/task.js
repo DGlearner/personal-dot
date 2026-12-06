@@ -1,0 +1,224 @@
+import { api } from "../core/api.js";
+import { $, button, element, setPage, showDialog, showStatus } from "../core/dom.js";
+import { dotPath } from "../core/routes.js";
+import { runningStatuses, state, taskDot } from "../core/state.js";
+import { section } from "./messages.js";
+import { createRunRenderer } from "./run-messages.js";
+import { dot, draft, renderDotSessions, renderSessionHeading } from "./sessions.js";
+import { closeTaskStream, loadTaskHistory, openTaskStream } from "./stream.js";
+
+function applyTask(task) {
+  state.task = task;
+  const saved = state.tasks.findIndex(({ id }) => id === task.id);
+  if (saved !== -1) state.tasks[saved] = { ...state.tasks[saved], ...task };
+  dot(taskDot(task));
+  showStatus(task.status);
+  const container = $("task-actions");
+  container.replaceChildren();
+  if (task.mode === "edit") {
+    if (task.worktreePath || task.status === "completed")
+      container.append(button("查看历史差异", () => openDiff(task)));
+    return;
+  }
+  container.append(button("会话上下文", async () => {
+    const url = "/api/tasks/" + task.id + "/context";
+    const session = await api(url);
+    if (state.task?.id !== task.id) return;
+    const panel = element("div");
+    const notes = element("textarea");
+    notes.value = session.notes;
+    notes.maxLength = 4000;
+    notes.setAttribute("aria-label", "用于续聊的会话要点");
+    notes.placeholder = "例如已选方案、验收条件、还未解决的问题";
+    panel.append(
+      element("p", "保存后，这些要点会在本会话的后续请求中发给 " + session.destination.label + "。清空后保存可撤回。"),
+      notes,
+      button("从本会话提取要点", async () => {
+        const { draft } = await api(url + "/draft");
+        const current = notes.value.trim();
+        if (!current.includes(draft))
+          notes.value = [current, draft].filter(Boolean).join("\n\n").slice(0, notes.maxLength);
+        notes.focus();
+      }),
+    );
+    if (session.notes && !session.authorized)
+      panel.append(element("p", "模型服务已切换，请重新确认这些要点。"));
+    showDialog("会话上下文", panel, async () => {
+      await api(url, { notes: notes.value, destination: session.destination.key });
+    }, "保存并用于续聊");
+  }));
+  if (["planning", "executing", "verifying"].includes(task.status))
+    container.append(
+      button("取消当前运行", () =>
+        api("/api/tasks/" + task.id + "/cancel", {}),
+      ),
+    );
+  if (
+    ["created", "awaiting_user", "failed", "cancelled"].includes(task.status)
+  ) {
+    if (task.status === "created") {
+      container.append(button("启动任务", () => start(task.id)));
+    } else {
+      container.append(
+        button("继续任务", () => {
+          const input = element("textarea");
+          input.placeholder = "补充信息（可选）";
+          input.setAttribute("aria-label", "补充信息");
+          showDialog("继续任务", input, () =>
+            start(task.id, input.value.trim()),
+          );
+        }),
+      );
+    }
+  }
+  if (task.worktreePath || (task.mode === "edit" && task.status === "completed"))
+    container.append(
+      button(
+        task.status === "ready_for_review" ? "审核差异" : "查看差异",
+        () => openDiff(task),
+      ),
+    );
+  if (task.mode === "edit" && task.worktreePath &&
+      ["ready_for_review", "awaiting_user", "failed", "cancelled"].includes(task.status))
+    container.append(button("重新验证", async () => {
+      await api("/api/tasks/" + task.id + "/revalidate", {});
+      await openTask(task.id);
+    }));
+  if (task.status === "completed" && task.worktreePath && task.commitSha)
+    container.append(button("释放 Worktree", async () => {
+      await api("/api/tasks/" + task.id + "/release", {});
+      await openTask(task.id);
+    }));
+}
+function conversationNearBottom(conversation) {
+  return conversation.getClientRects().length > 0 &&
+    conversation.scrollHeight - conversation.clientHeight - conversation.scrollTop <= 2;
+}
+
+function scrollConversationToBottom(conversation) {
+  if (conversation.getClientRects().length) conversation.scrollTop = conversation.scrollHeight;
+}
+
+
+export async function start(taskID, answer, resumeQuestionnaire) {
+  const generation = state.generation;
+  const run = await api("/api/tasks/" + taskID + "/runs", { answer, resumeQuestionnaire });
+  if (generation !== state.generation) return;
+  if (state.task?.id !== taskID || !state.stream || state.stream.readyState === EventSource.CLOSED) {
+    await openTask(taskID);
+    return;
+  }
+  if (state.task.runID !== run.id) {
+    applyTask({ ...state.task, runID: run.id, status: run.status });
+  }
+  scrollConversationToBottom($("conversation"));
+}
+
+export async function openTask(taskID) {
+  const previousURL = location.href;
+  const generation = closeTaskStream();
+  const events = await loadTaskHistory(taskID, generation);
+  if (generation !== state.generation || location.href !== previousURL) return;
+  const { task } = await api("/api/tasks/" + taskID);
+  if (generation !== state.generation || location.href !== previousURL) return;
+  setPage("conversation");
+  history.replaceState(null, "", dotPath(taskDot(task), task.id));
+  state.room = false;
+  state.groupID = task.groupID ?? null;
+  if (state.task?.id !== task.id) $("prompt").value = "";
+  state.handoff = null;
+  state.evidenceFrom = null;
+  state.sessionStats = {
+    rounds: 0,
+    tokens: 0,
+    reported: false,
+    incomplete: false,
+    models: new Set(),
+    runs: new Map(),
+  };
+  const stats = state.sessionStats;
+  $("handoff-note").textContent = "";
+  applyTask(task);
+  const conversation = $("conversation");
+  conversation.replaceChildren();
+  section("你", task.prompt, task.createdAt);
+  // Streaming Markdown is rendered in an animation frame, after the SSE handler returns.
+  const renderRunEvent = createRunRenderer(task, (render) => {
+    if (generation !== state.generation) return;
+    const followReply = conversationNearBottom(conversation);
+    render();
+    if (followReply) scrollConversationToBottom(conversation);
+  }, (receipt, claim) => {
+    draft("review", { room: true, groupID: task.groupID });
+    state.evidenceFrom = { taskID: task.id, runID: receipt.runID, claimID: claim.id };
+    $("handoff-note").textContent = "已选查证结论 · " + claim.conclusion.slice(0, 60);
+    $("prompt").value = "请根据这条查证结论给我一道面试追问。";
+    $("prompt").focus();
+  }, (receipt) => {
+    draft("resume", { room: true, groupID: task.groupID });
+    state.resumeSource = {
+      sourceTaskID: task.id,
+      sourceRunID: receipt.runID,
+      projectName: [...$("repo").options].find((option) => option.value === task.repositoryID)?.text ?? "",
+    };
+    $("handoff-note").textContent = "已关联本次筑码查证";
+    $("prompt").value = "根据查证回执生成项目简历条目";
+    $("compose").requestSubmit();
+  }, (runID, fields) => start(taskID, undefined, { runID, fields }));
+  openTaskStream(taskID, generation, (event, replyText, replaying) => {
+    const followReply = !replaying && conversationNearBottom(conversation);
+    if (event.type === "run_started" || event.type === "run_stopped") {
+      const conversation = state.tasks.find(({ id }) => id === taskID);
+      if (conversation && event.createdAt > (conversation.lastActiveAt ?? conversation.createdAt)) {
+        conversation.lastActiveAt = event.createdAt;
+        state.tasks.sort((left, right) =>
+          (right.lastActiveAt ?? right.createdAt).localeCompare(left.lastActiveAt ?? left.createdAt),
+        );
+        if (!replaying) renderDotSessions();
+      }
+    }
+    if (event.type === "run_started") {
+      stats.runs.set(event.runID, event.data);
+      if (!event.data.revalidate && (stats.rounds === 0 || event.data.answer)) stats.rounds++;
+      if (!replaying) renderSessionHeading();
+    }
+    renderRunEvent(event, replyText);
+    if (event.type === "run_stopped") {
+      const usage = event.data.usage;
+      const started = stats.runs.get(event.runID);
+      stats.runs.delete(event.runID);
+      if (!usage || usage.requests > usage.reportedRequests) stats.incomplete = true;
+      if (usage) {
+        stats.tokens += usage.totalTokens;
+        if (usage.reportedRequests > 0) stats.reported = true;
+      }
+      if (started?.model && (usage?.requests > 0 || (!usage && !started.revalidate))) {
+        stats.models.add(usage?.source === "fixture" ? started.model + "（演示）" : started.model);
+      }
+      if (!replaying) {
+        renderSessionHeading();
+        api("/api/tasks/" + taskID)
+          .then(({ task }) => {
+            if (state.generation === generation) applyTask(task);
+          })
+          .catch(() => {});
+      }
+    } else if (!replaying && event.type === "state_changed") {
+      if (runningStatuses.includes(state.task.status))
+        showStatus(event.data.status);
+    }
+    if (followReply) scrollConversationToBottom(conversation);
+  }, events);
+  renderSessionHeading();
+  renderDotSessions();
+  scrollConversationToBottom(conversation);
+}
+
+async function openDiff(task) {
+  const data = await api("/api/tasks/" + task.id + "/diff");
+  const panel = element("div");
+  const test = task.receipt?.test;
+  if (test) panel.append(element("p", "测试 " + test.status + " · " + test.runID));
+  panel.append(element("pre", data.diff || "当前没有差异。"));
+  showDialog("历史差异", panel);
+}

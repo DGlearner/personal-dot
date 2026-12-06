@@ -1,0 +1,292 @@
+import type { FastifyInstance } from "fastify";
+import { Type } from "typebox";
+import type { DotRuntime } from "../agents/runtime.js";
+import type { Store } from "../infra/db.js";
+import { repoPath, repoReadPath, type GitWorkspace } from "../infra/git.js";
+import type { ChatGroup, CustomDot, Repository, Task } from "../types.js";
+import { id, now } from "../utils.js";
+import type { OperationHandler } from "./operation.js";
+import { input, none, object, param, string } from "./request.js";
+
+const verificationProfile = object({
+  image: Type.String({ pattern: "^[a-zA-Z0-9./:_-]+@sha256:[a-f0-9]{64}$", maxLength: 250 }),
+  executable: Type.String({ pattern: "^(?:/[a-zA-Z0-9_.-]+)*/?[a-zA-Z][a-zA-Z0-9_.-]*$", maxLength: 150 }),
+  args: Type.Array(Type.String({ maxLength: 500, pattern: "^[^\\u0000\\r\\n]*$" }), { maxItems: 30 }),
+  inputs: Type.Optional(Type.Array(string(), { minItems: 1, maxItems: 30 })),
+  timeoutSeconds: Type.Integer({ minimum: 1, maximum: 120 }),
+});
+
+const resumeFields = {
+  experienceType: Type.Optional(Type.Union([Type.Literal("personal"), Type.Literal("internship")])),
+  target: string(4000),
+  contribution: string(8000),
+  projectName: Type.Optional(string(160)),
+  projectSummary: Type.Optional(string(3000)),
+  period: Type.Optional(string(80)),
+  techStack: Type.Optional(Type.Array(string(100), { maxItems: 24 })),
+};
+
+export function registerTaskRoutes(
+  app: FastifyInstance,
+  store: Store,
+  git: GitWorkspace,
+  runtime: DotRuntime,
+  operation: OperationHandler,
+) {
+  app.post("/api/tasks", async (request) => {
+    const args = input(
+      request,
+      object({
+        mode: Type.Union([
+          Type.Literal("inspect"),
+          Type.Literal("edit"),
+          Type.Literal("review"),
+          Type.Literal("chat"),
+          Type.Literal("resume"),
+        ]),
+        resumeInput: Type.Optional(object({ ...resumeFields,
+          sourceTaskID: Type.Optional(string(64)), sourceRunID: Type.Optional(string(64)) })),
+        customDotID: Type.Optional(string(64)),
+        groupID: Type.Optional(string(64)),
+        repositoryID: Type.Optional(string(64)),
+        ref: Type.Optional(string(200)),
+        prompt: string(16_000),
+        allowedPaths: Type.Optional(Type.Array(string(), { maxItems: 15 })),
+        handoffFrom: Type.Optional(string(64)),
+        evidenceFrom: Type.Optional(object({
+          taskID: string(64),
+          runID: string(64),
+          claimID: string(64),
+        })),
+        readScope: Type.Optional(string(500)),
+        workspaceMode: Type.Optional(Type.Union([Type.Literal("current"), Type.Literal("worktree")])),
+        acceptance: Type.Optional(string(2000)),
+        verification: Type.Optional(verificationProfile),
+      }),
+    );
+    return operation(
+      request,
+      undefined,
+      false,
+      async (pending) => {
+        const dotID = args.mode === "inspect" || args.mode === "edit" ? "zhuma" : args.mode;
+        if (String(args.mode) === "edit") throw new Error("FORBIDDEN");
+        if (dotID !== "resume" && args.resumeInput) throw new Error("INVALID_INPUT");
+        if ((dotID === "chat") !== !!args.customDotID) throw new Error("INVALID_INPUT");
+        if (args.customDotID) store.require<CustomDot>("custom_dot", args.customDotID);
+        const group = args.groupID ? store.require<ChatGroup>("chat_group", args.groupID) : undefined;
+        if (group && !group.memberIDs.includes(args.customDotID ?? dotID)) throw new Error("FORBIDDEN");
+        if (args.mode === "inspect" && !args.repositoryID)
+          throw new Error("REPOSITORY_REQUIRED");
+        const repository = args.mode === "review" || args.mode === "chat" ||
+          (args.mode === "resume" && !args.repositoryID)
+          ? null
+          : store.require<Repository>("repository", args.repositoryID ?? "");
+        const sha = repository && args.mode !== "resume"
+          ? await git.resolveCommit(
+              repository,
+              args.workspaceMode === "current" && args.mode === "edit" ? "HEAD" : args.ref ?? repository.defaultRef,
+            )
+          : null;
+        const permission = [
+          ...new Set((args.allowedPaths ?? []).map((path) => repoPath(path))),
+        ];
+        if (args.mode === "edit" && !permission.length)
+          throw new Error("PATH_FORBIDDEN");
+        if (args.mode !== "edit" && (args.workspaceMode || args.acceptance || args.verification))
+          throw new Error("INVALID_INPUT");
+        if (args.workspaceMode === "current" && args.ref && args.ref !== "HEAD")
+          throw new Error("INVALID_INPUT");
+        if (args.handoffFrom) {
+          const source = store.task(args.handoffFrom);
+          if (source.status !== "completed" || args.mode !== "inspect" || source.mode !== "review")
+            throw new Error("INVALID_HANDOFF");
+        }
+        let evidenceHandoff: Task["evidenceHandoff"];
+        if (args.evidenceFrom) {
+          const reference = args.evidenceFrom;
+          const source = store.task(reference.taskID);
+          if (args.handoffFrom || args.mode !== "review" || !args.groupID ||
+              args.groupID !== source.groupID || source.mode !== "inspect" ||
+              !store.require<ChatGroup>("chat_group", args.groupID).memberIDs.includes("zhuma"))
+            throw new Error("INVALID_HANDOFF");
+          const receipt = store.completedReceipt(source.id, reference.runID);
+          const claim = receipt?.claims?.find(({ id }) => id === reference.claimID);
+          if (!receipt || !claim) throw new Error("INVALID_HANDOFF");
+          evidenceHandoff = {
+            sourceTaskID: source.id,
+            sourceRunID: reference.runID,
+            claims: [claim],
+            citations: receipt.citations.filter(({ evidenceID }) => claim.evidenceIDs.includes(evidenceID)),
+          };
+        }
+        const resumeInput = args.resumeInput;
+        if (resumeInput) {
+          const { sourceTaskID, sourceRunID } = resumeInput;
+          if (!!sourceTaskID !== !!sourceRunID || args.evidenceFrom)
+            throw new Error("INVALID_HANDOFF");
+          if (sourceTaskID && sourceRunID) {
+            const source = store.task(sourceTaskID);
+            if (!group || !group.memberIDs.includes("zhuma") || source.groupID !== group.id ||
+                source.dotID !== "zhuma" || source.mode !== "inspect" || !source.repositoryID ||
+                (repository && source.repositoryID !== repository.id))
+              throw new Error("INVALID_HANDOFF");
+            const receipt = store.completedReceipt(sourceTaskID, sourceRunID);
+            if (!receipt) throw new Error("INVALID_HANDOFF");
+            const claims = (receipt.claims ?? []).filter((claim) => claim.support === "supported");
+            if (!claims.length) throw new Error("INVALID_HANDOFF");
+            const ids = new Set(claims.flatMap(({ evidenceIDs }) => evidenceIDs));
+            evidenceHandoff = { sourceTaskID, sourceRunID, claims,
+              citations: receipt.citations.filter(({ evidenceID }) => ids.has(evidenceID)) };
+          }
+          if (!resumeInput.projectName && !repository) throw new Error("INVALID_INPUT");
+        }
+        if (args.readScope && args.mode !== "inspect") throw new Error("INVALID_INPUT");
+        const task: Task = {
+          id: id(),
+          mode: args.mode,
+          dotID,
+          resumeInput: resumeInput && {
+            experienceType: resumeInput.experienceType,
+            projectName: resumeInput.projectName?.trim(),
+            projectSummary: resumeInput.projectSummary?.trim(),
+            target: resumeInput.target,
+            contribution: resumeInput.contribution,
+            period: resumeInput.period?.trim(),
+            techStack: resumeInput.techStack?.map((item) => item.trim()),
+          },
+          customDotID: args.customDotID,
+          groupID: args.groupID,
+          repositoryID: repository?.id ?? null,
+          baseCommitSha: sha,
+          allowedPaths: permission,
+          readScope: args.readScope ? repoReadPath(args.readScope, true) : undefined,
+          prompt: args.prompt,
+          worktreePath: null,
+          status: "created",
+          writeAuthorized: false,
+          createdAt: now(),
+          handoffFrom: args.handoffFrom,
+          evidenceHandoff,
+          workspaceMode: args.mode === "edit" ? args.workspaceMode ?? "worktree" : undefined,
+          targetPath: args.workspaceMode === "current" ? repository?.path : undefined,
+          acceptance: args.acceptance,
+          verification: args.verification && {
+            ...args.verification,
+            inputs: args.verification.inputs?.map((path) => repoPath(path, true)),
+          },
+        };
+        const tracked = { ...pending, resource: task.id };
+        return store.transaction(() => {
+          store.saveTask(task);
+          store.event(task.id, null, "task_created", { status: task.status });
+          store.put("operation", { ...tracked, state: "done", response: task });
+          return task;
+        });
+      },
+    );
+  });
+
+  app.get("/api/tasks/:id", async (request) => {
+    const task = store.task(param(request));
+    return { task, run: task.runID ? store.require("run", task.runID) : null };
+  });
+
+  app.get("/api/tasks/:id/runs/:runID/evidence/:evidenceID", async (request) => {
+    const task = store.task(param(request));
+    if (task.mode !== "inspect" || !task.repositoryID || !task.baseCommitSha)
+      throw new Error("NOT_FOUND");
+    const receipt = store.completedReceipt(task.id, param(request, "runID"), true);
+    const cite = receipt?.citations.find(({ evidenceID }) => evidenceID === param(request, "evidenceID"));
+    if (!cite || cite.commitSha !== task.baseCommitSha) throw new Error("NOT_FOUND");
+    const repository = store.require<Repository>("repository", task.repositoryID);
+    const read = await git.readLines(repository, cite.commitSha, cite.path, cite.startLine, cite.endLine);
+    if (read.contentDigest !== cite.contentDigest) throw new Error("NOT_FOUND");
+    return { ...cite, text: read.text };
+  });
+
+  app.post("/api/tasks/:id/title", async (request) => {
+    const { title } = input(request, object({ title: string(80) }));
+    const taskID = param(request);
+    return operation(request, taskID, false, () => {
+      const task = store.task(taskID);
+      const name = title.replace(/\s+/g, " ").trim();
+      return store.saveTask({ ...task, title: name });
+    });
+  });
+
+  app.get("/api/tasks/:id/context", async (request) => {
+    const task = store.task(param(request));
+    return runtime.sessionContext(task.id);
+  });
+
+  app.get("/api/tasks/:id/context/draft", async (request) => {
+    const task = store.task(param(request));
+    const test = task.receipt?.test?.status;
+    const status = test ? {
+      passed: "通过", failed: "失败", unavailable: "环境不可用", cancelled: "已取消",
+    }[test] : undefined;
+    const draft = [
+      "原始目标：" + task.prompt.trim().slice(0, 650),
+      task.acceptance && "验收条件：" + task.acceptance.slice(0, 450),
+      ...store.recentUserInputs(task.id).map((message) => "最近补充：" + message.trim().slice(0, 400)),
+      status && "上次验证：" + status,
+      ...((task.receipt?.gaps ?? []).slice(0, 2).map((gap) => "待确认：" + gap.slice(0, 250))),
+    ].filter(Boolean).join("\n");
+    return { draft };
+  });
+
+  app.post("/api/tasks/:id/context", async (request) => {
+    const data = input(request, object({
+      notes: Type.String({ maxLength: 4000 }),
+      destination: string(64),
+    }));
+    const taskID = param(request);
+    return operation(request, taskID, false, () =>
+      runtime.saveSessionContext(taskID, data.notes, data.destination),
+    );
+  });
+
+  app.post("/api/tasks/:id/authorize", async () => { throw new Error("FORBIDDEN"); });
+  app.post("/api/tasks/:id/runs", async (request, reply) => {
+    const args = input(
+      request,
+      object({
+        answer: Type.Optional(string(16000)),
+        sourceOnly: Type.Optional(string(500)),
+        resumeQuestionnaire: Type.Optional(object({
+          runID: string(64),
+          fields: object({ ...resumeFields, projectName: string(160) }),
+        })),
+      }),
+    );
+    const taskID = param(request);
+    const run = await operation(request, taskID, false, (item) => {
+      const task = store.task(taskID);
+      if (args.sourceOnly) {
+        const scope = repoReadPath(args.sourceOnly, true);
+        const parent = task.readScope ?? ".";
+        if (task.mode !== "inspect" || !task.repositoryID || !args.answer || args.resumeQuestionnaire ||
+            scope === "." || (parent !== "." && scope !== parent && !scope.startsWith(parent + "/")))
+          throw new Error("INVALID_INPUT");
+        return runtime.start(task, args.answer, item, false, scope);
+      }
+      const questionnaire = args.resumeQuestionnaire;
+      if (!questionnaire) return runtime.start(task, args.answer, item);
+      if (task.mode !== "resume" || task.status !== "awaiting_user" ||
+          task.runID !== questionnaire.runID || !task.receipt?.resumeQuestionnaire)
+        throw new Error("TASK_NOT_STARTABLE");
+      return runtime.start({ ...task, resumeInput: questionnaire.fields }, undefined, item);
+    });
+    return reply.code(202).send(run);
+  });
+  app.post("/api/tasks/:id/cancel", async (request) => {
+    input(request, none);
+    const taskID = param(request);
+    return operation(request, taskID, false, async () => {
+      if (!runtime.running(taskID)) throw new Error("TASK_NOT_STARTABLE");
+      await runtime.cancel(taskID);
+      return store.task(taskID);
+    });
+  });
+}

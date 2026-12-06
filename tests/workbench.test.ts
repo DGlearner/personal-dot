@@ -1,18 +1,100 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { demoRepo } from "../scripts/demo-repo.js";
-import { Store } from "../src/db.js";
-import { GitWorkspace } from "../src/git.js";
+import { Store } from "../src/infra/db.js";
+import { compactContext, estimateContext } from "../src/agents/session-context.js";
+import { GitWorkspace } from "../src/infra/git.js";
 import { createApp } from "../src/server.js";
+import { applyPatch } from "../src/agents/zhuma/tools/apply-patch.js";
+import { listRepoFiles } from "../src/agents/zhuma/tools/list-repo-files.js";
+import { readWorktreeFile } from "../src/agents/zhuma/tools/read-worktree-file.js";
 import type { Task } from "../src/types.js";
-import { digest } from "../src/utils.js";
+import { digest, id } from "../src/utils.js";
+
+test("anchored patch preserves a long CRLF file and can retry a bad anchor", async () => {
+  await mkdir(resolve(".runtime"), { recursive: true });
+  const root = await mkdtemp(resolve(".runtime", "patch-"));
+  const store = new Store(":memory:");
+  try {
+    const path = "long.ts";
+    const file = join(root, path);
+    const prefix = Array.from({ length: 600 }, (_, index) =>
+      "// " + digest("fixture-" + index).slice(0, 36) + "\r\n",
+    ).join("");
+    const old = "const enabled = false;\r\n// flags";
+    const replacement = "const enabled = true;\r\n// flags";
+    const suffix = "\r\n" + old + "\r\n";
+    const original = prefix + old + suffix;
+    await writeFile(file, original);
+    const task: Task & { worktreePath: string } = {
+      id: "long-patch", dotID: "zhuma", mode: "edit", repositoryID: null,
+      baseCommitSha: null, allowedPaths: [path], worktreePath: root,
+      prompt: "Change the first flag", status: "executing",
+      writeAuthorized: true, createdAt: new Date().toISOString(),
+    };
+    const git = new GitWorkspace();
+    const observed = new Map<string, string>();
+    const read = readWorktreeFile(git, task, observed);
+    const pauses: string[] = [];
+    const patch = applyPatch(
+      store, git, task, "run", new AbortController().signal, observed,
+      () => {}, (question) => pauses.push(question),
+    );
+    await read.execute("read", { path });
+    const args = { path, expectedDigest: digest(original), anchorLine: 601, expectedOld: old, replacement };
+    assert.equal(observed.get(path), args.expectedDigest);
+    await assert.rejects(patch.execute("bad", { ...args, anchorLine: 600 }), /ANCHOR_MISMATCH/);
+    assert.deepEqual(store.get("operation", "run/bad"), {
+      id: "run/bad", fingerprint: digest({ ...args, anchorLine: 600 }),
+      resource: task.id, state: "done", response: { error: "ANCHOR_MISMATCH" },
+    });
+    assert.equal(await readFile(file, "utf8"), original);
+    assert.equal(pauses.length, 0);
+    const applied = await patch.execute("good", args);
+    assert.deepEqual(await patch.execute("good", args), applied);
+    assert.deepEqual(await readFile(file), Buffer.from(prefix + replacement + suffix));
+    await assert.rejects(patch.execute("without-reread", args), /FILE_READ_REQUIRED/);
+    await read.execute("read-again", { path });
+    const current = prefix + replacement + suffix;
+    await writeFile(file, current + "// external edit\r\n");
+    await assert.rejects(patch.execute("stale", {
+      ...args, expectedDigest: digest(current), expectedOld: replacement, replacement: old,
+    }), /PATCH_CONFLICT/);
+    assert.equal(await readFile(file, "utf8"), current + "// external edit\r\n");
+    assert.equal(pauses.length, 1);
+  } finally {
+    store.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("context compaction shortens older tool results and keeps the current request", () => {
+  const request: AgentMessage = { role: "user", content: "保留当前请求", timestamp: 0 };
+  const output = (toolCallId: string, text: string): AgentMessage => ({
+    role: "toolResult", toolCallId, toolName: "read_repo_lines",
+    content: [{ type: "text", text }], isError: false, timestamp: 0,
+  });
+  const old = output("old", "旧输出".repeat(4000));
+  const latest = output("latest", "最新输出".repeat(30));
+  const messages = [request, old, latest];
+  const compacted = compactContext(messages, 1000);
+  assert.ok(compacted.before > 1000);
+  assert.ok(compacted.after <= 1000);
+  assert.strictEqual(compacted.messages[0], request);
+  assert.strictEqual(compacted.messages[2], latest);
+  assert.equal(compacted.messages[1]?.role, "toolResult");
+  if (compacted.messages[1]?.role === "toolResult")
+    assert.equal(compacted.messages[1].toolCallId, "old");
+  assert.strictEqual(compactContext(messages, estimateContext(messages)).messages, messages);
+  assert.strictEqual(messages[1], old);
+});
 
 test(
-  "Pi tasks, handoff, idempotency, scoped memory and reviewed Git commit",
+  "Pi tasks, handoff, idempotency, scoped memory and read-only task boundaries",
   { timeout: 100_000 },
   async () => {
     await mkdir(resolve(".runtime"), { recursive: true });
@@ -20,26 +102,7 @@ test(
     const path = demoRepo(root);
     const store = new Store(join(root, "state.sqlite"));
     const git = new GitWorkspace(join(root, "private"));
-    const app = createApp({
-      store,
-      git,
-      sandbox: process.env.PERSONAL_DOT_TEST_IMAGE
-        ? undefined
-        : {
-            async run(task, command) {
-              return {
-                runID: "test-double",
-                command,
-                status: "passed",
-                exitCode: 0,
-                output: "test double",
-                diffDigest: digest(await git.diff(task)),
-                startedAt: new Date().toISOString(),
-                finishedAt: new Date().toISOString(),
-              };
-            },
-          },
-    });
+    const app = createApp({ store, git });
     const headers = { host: "127.0.0.1", "content-type": "application/json" };
     let serial = 0;
     const post = (url: string, payload: object, key = "request-" + ++serial) =>
@@ -87,6 +150,18 @@ test(
         5,
       );
       assert.equal(match?.path, "answer.mjs");
+      const list = listRepoFiles(git, repo.repository, repo.commitSha);
+      for (const prefix of [".", "./", "/"]) {
+        const result = await list.execute("fixture", { prefix, offset: 0 });
+        assert.match(JSON.stringify(result.content), /answer\.mjs/);
+        const matches = await git.search(repo.repository, repo.commitSha, "TODO", prefix, 5);
+        assert.equal(matches[0]?.path, "answer.mjs");
+      }
+      const excerpt = await git.readLines(repo.repository, repo.commitSha, "./answer.mjs", 1, 1);
+      assert.equal(excerpt.path, "answer.mjs");
+      for (const scope of ["../", "/etc", "./.git/"]) {
+        await assert.rejects(git.search(repo.repository, repo.commitSha, "TODO", scope, 5), /PATH_FORBIDDEN/);
+      }
       const greeting = (
         await post("/api/tasks", { mode: "review", prompt: "你是谁？" })
       ).json() as Task;
@@ -94,6 +169,7 @@ test(
       assert.equal((await post(greetingUrl + "/runs", {})).statusCode, 202);
       const greetingDone = await wait(greeting);
       assert.equal(greetingDone.status, "completed");
+      assert.equal(greetingDone.title, "你是谁");
       assert.deepEqual(greetingDone.receipt?.gaps, []);
       assert.match(greetingDone.receipt?.conclusion ?? "", /我是复盘 Dot/);
       const greetingEvents = (await get(greetingUrl + "/events")).json();
@@ -101,6 +177,30 @@ test(
         greetingEvents.slice(-2).map((event: { type: string }) => event.type),
         ["assistant", "run_stopped"],
       );
+      const followUp = "面试官：如何复测？\n我会先从失败用例开始。";
+      const reviewFollowUp = await post(greetingUrl + "/runs", { answer: followUp });
+      assert.equal(reviewFollowUp.statusCode, 202, reviewFollowUp.body);
+      assert.equal(reviewFollowUp.json().taskID, greeting.id);
+      assert.equal(
+        (await post(greetingUrl + "/title", { title: "  面试验证记录  " })).json().title,
+        "面试验证记录",
+      );
+      const continuedReview = await wait(greeting);
+      assert.equal(continuedReview.status, "completed");
+      assert.equal(continuedReview.title, "面试验证记录");
+      assert.equal(continuedReview.receipt?.review?.quote, "面试官：如何复测？");
+      assert.ok((await get(greetingUrl + "/events")).json().some(
+        (event: { type: string; data: { answer?: string } }) =>
+          event.type === "run_started" && event.data.answer === followUp,
+      ));
+      const contextURL = greetingUrl + "/context";
+      const context = (await get(contextURL)).json();
+      assert.equal(context.authorized, false);
+      assert.match((await get(contextURL + "/draft")).json().draft, /如何复测/);
+      const note = "下轮使用已确认的方案二";
+      assert.equal((await post(contextURL, { notes: note, destination: "stale" })).json().error, "CONTEXT_DESTINATION_CHANGED");
+      assert.equal((await post(contextURL, { notes: note, destination: context.destination.key })).json().authorized, true);
+      assert.equal((await get(contextURL)).json().notes, note);
       const review = (
         await post("/api/tasks", {
           mode: "review",
@@ -126,6 +226,8 @@ test(
       const inspect = (
         await post("/api/tasks", payload, "inspect-key")
       ).json() as Task;
+      assert.equal((await get("/api/tasks/" + inspect.id + "/context")).json().notes, "");
+      assert.equal((await post(contextURL, { notes: "", destination: context.destination.key })).json().authorized, false);
       assert.equal(
         (await post("/api/tasks", payload, "inspect-key")).json().id,
         inspect.id,
@@ -156,6 +258,17 @@ test(
       const checked = await wait(inspect);
       assert.equal(checked.status, "completed", JSON.stringify(checked));
       assert.equal(checked.receipt?.citations[0]?.commitSha, repo.commitSha);
+      const { run: checkedRun } = (await get("/api/tasks/" + inspect.id)).json();
+      assert.deepEqual(checkedRun.usage, {
+        source: "fixture", requests: 3, reportedRequests: 3,
+        input: 30, output: 30, cacheRead: 0, cacheWrite: 0, totalTokens: 60,
+      });
+      const inspectFollowUp = await post("/api/tasks/" + inspect.id + "/runs", {
+        answer: "请再查一下测试如何运行。",
+      });
+      assert.equal(inspectFollowUp.statusCode, 202, inspectFollowUp.body);
+      assert.equal(inspectFollowUp.json().taskID, inspect.id);
+      assert.equal((await wait(inspect)).status, "completed");
       const history = (
         await get("/api/tasks/" + inspect.id + "/events")
       ).json();
@@ -184,81 +297,23 @@ test(
           .status,
         "revoked",
       );
-      assert.equal(
-        (
-          await post("/api/tasks", {
-            mode: "edit",
-            repositoryID: repo.repository.id,
-            prompt: "修改",
-            allowedPaths: ["src/../../secret"],
-          })
-        ).statusCode,
-        400,
-      );
-      const created = await post("/api/tasks", {
-        mode: "edit",
-        repositoryID: repo.repository.id,
-        prompt: "更新演示常量",
-        allowedPaths: ["answer.mjs"],
+      const denied = await post("/api/tasks", {
+        mode: "edit", repositoryID: repo.repository.id,
+        prompt: "修改", allowedPaths: ["answer.mjs"],
       });
-      assert.equal(created.statusCode, 200, created.body);
-      const edit = created.json() as Task;
-      assert.equal(
-        (await post("/api/tasks/" + edit.id + "/runs", {})).statusCode,
-        400,
-      );
-      await post("/api/tasks/" + edit.id + "/authorize", {});
-      assert.equal(
-        (await post("/api/tasks/" + edit.id + "/runs", {})).statusCode,
-        202,
-      );
-      const ready = await wait(edit);
-      assert.equal(ready.status, "ready_for_review", JSON.stringify(ready));
-      if (process.env.PERSONAL_DOT_TEST_IMAGE) {
-        assert.match(ready.receipt!.test!.output, /test.*2/s);
-        assert.equal(ready.receipt!.test!.exitCode, 0);
-      }
-      const editURL = "/api/tasks/" + edit.id;
-      const preview = (await get(editURL + "/diff")).json();
-      const expected = {
-        message: "fix: update demo constant",
-        diffDigest: preview.diffDigest,
-        testRunID: ready.receipt!.test!.runID,
-      };
-      const changedFile = join(edit.worktreePath!, "answer.mjs");
-      const reviewedText = await readFile(changedFile, "utf8");
-      await writeFile(changedFile, reviewedText + "\n// edited after review\n");
-      assert.equal(
-        (await post(editURL + "/commit", expected)).json().error,
-        "REVIEW_STALE",
-      );
-      await writeFile(changedFile, reviewedText);
-      const completed = await post(
-        editURL + "/commit",
-        expected,
-        "commit-once",
-      );
-      assert.equal(completed.statusCode, 200, completed.body);
-      assert.equal(
-        (await post(editURL + "/commit", expected, "commit-once")).json()
-          .commitSha,
-        completed.json().commitSha,
-      );
-      assert.equal(
-        execFileSync("git", ["rev-parse", "HEAD"], {
-          cwd: path,
-          encoding: "utf8",
-        }).trim(),
-        repo.commitSha,
-      );
-      assert.equal(
-        (await get(editURL + "/diff")).json().diffDigest,
-        preview.diffDigest,
-      );
+      assert.equal(denied.statusCode, 403);
+      const legacy = store.saveTask({
+        ...inspect, id: id(), mode: "edit", status: "ready_for_review",
+        writeAuthorized: true, allowedPaths: ["answer.mjs"],
+      });
+      const legacyURL = "/api/tasks/" + legacy.id;
+      for (const action of ["authorize", "runs", "revalidate", "commit", "confirm"])
+        assert.equal((await post(legacyURL + "/" + action, {})).statusCode, 403);
+      assert.equal((await get(legacyURL + "/diff")).statusCode, 200);
     } finally {
       await app.close();
       store.close();
-      await rm(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
     }
   },
 );

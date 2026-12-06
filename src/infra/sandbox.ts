@@ -1,10 +1,10 @@
 import { execFile, spawn } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { resolve } from "node:path";
 import { promisify } from "node:util";
 import { GitWorkspace } from "./git.js";
-import type { Task } from "./types.js";
-import { digest, id, now } from "./utils.js";
+import type { Task } from "../types.js";
+import { digest, id, now } from "../utils.js";
 
 export type SandboxCommand = "test";
 export type SandboxResult = {
@@ -17,6 +17,8 @@ export type SandboxResult = {
   startedAt: string;
   finishedAt: string;
   image?: string;
+  snapshotDigest?: string;
+  verification?: Task["verification"];
 };
 export interface TestRunner {
   run(
@@ -46,6 +48,10 @@ export class SandboxManager implements TestRunner {
     const name = "personal-dot-" + runID;
     const startedAt = now();
     const diffDigest = digest(await this.git.diff(task));
+    const verification = task.verification ?? {
+      image: this.image, executable: "node", args: ["--test", "--test-reporter=tap"], timeoutSeconds: 60,
+    };
+    let snapshotDigest: string | undefined;
     const result = (
       status: SandboxResult["status"],
       exitCode: number | null,
@@ -59,16 +65,17 @@ export class SandboxManager implements TestRunner {
       diffDigest,
       startedAt,
       finishedAt: now(),
-      image: this.image,
+      image: verification.image,
+      verification,
+      snapshotDigest,
     });
     if (
-      !this.image ||
-      !/^[a-zA-Z0-9./:_-]+@sha256:[a-f0-9]{64}$/.test(this.image)
+      !/^[a-zA-Z0-9./:_-]+@sha256:[a-f0-9]{64}$/.test(verification.image)
     )
       return result(
         "unavailable",
         null,
-        "请配置本机已有的 Node 测试镜像摘要。",
+        "请配置本机已有的测试镜像摘要。",
       );
     let info;
     try {
@@ -91,19 +98,15 @@ export class SandboxManager implements TestRunner {
     await mkdir(parent, { recursive: true });
     const staging = await mkdtemp(resolve(parent, "input-"));
     try {
-      for (const path of await this.git.listFiles(
-        task.worktreePath,
-        task.baseCommitSha,
-      )) {
-        signal.throwIfAborted();
-        const target = resolve(staging, path);
-        await mkdir(dirname(target), { recursive: true });
-        await copyFile(
-          await this.git.worktreeFile(task.worktreePath, path),
-          target,
-        );
+      try {
+        snapshotDigest = await this.git.verificationSnapshot(task, signal, staging);
+      } catch (error) {
+        if (error instanceof Error && /^VERIFICATION_INPUT_(?:MISSING|LIMIT)$/.test(error.message))
+          return result("unavailable", null, "验证输入缺失、未覆盖修改文件或超出大小限制。请检查验证配置。");
+        throw error;
       }
-      if (digest(await this.git.diff(task)) !== diffDigest)
+      if (digest(await this.git.diff(task)) !== diffDigest ||
+          await this.git.verificationSnapshot(task, signal) !== snapshotDigest)
         throw new Error("PATCH_CONFLICT");
       if (staging.includes(",")) throw new Error("SANDBOX_PATH_INVALID");
       const args = [
@@ -144,12 +147,11 @@ export class SandboxManager implements TestRunner {
         "--env",
         "NODE_ENV=test",
         "--entrypoint",
-        "node",
-        this.image,
-        "--test",
-        "--test-reporter=tap",
+        verification.executable,
+        verification.image,
+        ...verification.args,
       ];
-      const timed = AbortSignal.timeout(60_000);
+      const timed = AbortSignal.timeout(verification.timeoutSeconds * 1000);
       const stop = AbortSignal.any([signal, timed]);
       stop.throwIfAborted();
       const child = spawn("docker", args, {
@@ -180,7 +182,7 @@ export class SandboxManager implements TestRunner {
         await cleanup;
         if (signal.aborted) return result("cancelled", code, output);
         if (timed.aborted) return result("failed", 124, output);
-        if (code === 0 && !/^# tests [1-9]\d*\s*$/m.test(output))
+        if (code === 0 && !task.verification && !/^# tests [1-9]\d*\s*$/m.test(output))
           return result("failed", code, output + "\n未发现已执行的测试。");
         return result(
           code === 0 ? "passed" : code === 125 ? "unavailable" : "failed",

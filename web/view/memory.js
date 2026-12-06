@@ -1,0 +1,326 @@
+import { api } from "../core/api.js";
+import { $, button, dotIcon, element, perform, setPage, showDialog } from "../core/dom.js";
+import { state } from "../core/state.js";
+import { registerRepository } from "./bootstrap.js";
+import { appendInterviewBreakdown, appendResumeText, openInterviewSave, openResumeSave, renderMarkdown, resumeDateFor } from "./messages.js";
+import { openTask } from "./task.js";
+
+let workspaceRequest = 0;
+
+const workspaceKinds = {
+  project: "项目简介",
+  missing: "待填写",
+  saved: "已收录面经",
+  candidate: "待收录复盘",
+  resume: "简历草稿",
+};
+
+function workspaceEntries(dotID, data) {
+  if (dotID === "resume") return data.saved.map((entry) => ({
+    ...entry, kind: "resume", preview: resumeDateFor(entry) + " · " + entry.draft.target,
+  }));
+  if (dotID === "zhuma") {
+    return data.projects.map(({ repository, memory }) => ({
+      id: repository.id,
+      title: repository.name,
+      path: repository.path,
+      kind: memory?.summary ? "project" : "missing",
+      preview: memory?.summary || repository.path,
+      memory,
+    }));
+  }
+  return [
+    ...data.saved.map((entry) => ({ ...entry, kind: "saved" })),
+    ...data.candidates.map((entry) => ({ ...entry, kind: "candidate" })),
+  ].map((entry) => ({
+    ...entry,
+    preview: entry.notes || entry.review.feedback || entry.review.quote ||
+      entry.review.summaryMarkdown?.replace(/^#{1,6}\s+/gm, "").slice(0, 120),
+  }));
+}
+
+function memoryBadge(kind) {
+  const badge = element("span", workspaceKinds[kind], "memory-badge");
+  badge.dataset.kind = kind;
+  return badge;
+}
+
+function memoryDate(value) {
+  return new Date(value).toLocaleString("zh-CN");
+}
+
+function renderProjectDetail(panel, entry, drafts, onSaved) {
+  panel.append(element("p", entry.path, "workspace-meta memory-source"));
+  const form = element("form");
+  const label = element("label", "项目简介");
+  const summary = element("textarea");
+  summary.value = drafts.get(entry.id) ?? entry.memory?.summary ?? "";
+  summary.maxLength = 4000;
+  summary.rows = 6;
+  summary.placeholder = "记录项目用途、主要模块或需要长期记住的约定…";
+  summary.oninput = () => drafts.set(entry.id, summary.value);
+  label.append(summary);
+  const actions = element("div", undefined, "workspace-actions");
+  const save = element("button", "保存简介", "memory-button memory-primary");
+  save.type = "submit";
+  const status = element("span", entry.memory ? "更新于 " + memoryDate(entry.memory.updatedAt) : "", "workspace-meta");
+  status.setAttribute("role", "status");
+  actions.append(save, status);
+  form.append(label, actions);
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    perform(async () => {
+      const submitted = summary.value;
+      save.disabled = true;
+      status.textContent = "";
+      try {
+        const saved = await api("/api/workspace-memory/zhuma/" + entry.id, { summary: submitted });
+        if (drafts.get(entry.id) === submitted) drafts.delete(entry.id);
+        if (summary.value === submitted) summary.value = saved.summary;
+        status.textContent = "已保存 · " + memoryDate(saved.updatedAt);
+        onSaved(saved);
+      } finally {
+        save.disabled = false;
+      }
+    });
+  };
+  panel.append(form);
+}
+
+function renderReviewContent(panel, review) {
+  const { quote, feedback, practice, breakdown, summaryMarkdown } = review;
+  for (const [label, text] of [
+    ["原文引用", !breakdown && quote],
+    ["复盘点评", !summaryMarkdown && feedback],
+    ["复练题", !breakdown && practice],
+  ]) {
+    if (!text) continue;
+    const part = element("div", undefined, "workspace-review-part");
+    part.append(element("h3", label), element("p", text));
+    panel.append(part);
+  }
+  if (summaryMarkdown) {
+    const draft = element("div", undefined, "memory-review-markdown");
+    renderMarkdown(draft, summaryMarkdown);
+    panel.append(draft);
+  } else appendInterviewBreakdown(panel, review);
+}
+
+function renderReviewDetail(panel, entry, onSaved, onDismissed) {
+  const metadata = [
+    entry.interviewDate && "面试日期 " + entry.interviewDate,
+    "整理于 " + memoryDate(entry.reviewedAt),
+    entry.savedAt && "收录于 " + memoryDate(entry.savedAt),
+  ].filter(Boolean);
+  panel.append(element("p", metadata.join(" · "), "workspace-meta"));
+  if (entry.notes) panel.append(element("p", entry.notes, "memory-notes"));
+
+  const content = element("div", undefined, "memory-review-content");
+  renderReviewContent(content, entry.review);
+  const actions = element("div", undefined, "workspace-actions memory-review-actions");
+  if (content.childElementCount) {
+    actions.append(button("查看面经", () => {
+      const reader = element("article", undefined, "memory-review-content");
+      renderReviewContent(reader, entry.review);
+      showDialog(entry.title, reader, undefined, undefined, { fixedSize: true });
+    }, "memory-button memory-primary"));
+  }
+  if (entry.kind === "candidate") {
+    actions.append(button("收录面经", () => openInterviewSave(entry, onSaved), "memory-button memory-primary"));
+  }
+  actions.append(button("查看原会话", () => openTask(entry.taskID), "memory-button"));
+  if (entry.kind === "candidate") {
+    const dismiss = button("剔除", async () => {
+      dismiss.disabled = true;
+      try {
+        await api("/api/workspace-memory/review/" + entry.id + "/dismiss", { taskID: entry.taskID });
+        onDismissed();
+      } finally {
+        dismiss.disabled = false;
+      }
+    }, "memory-button memory-dismiss");
+    dismiss.title = "从待收录列表中剔除";
+    dismiss.setAttribute("aria-label", "剔除待收录复盘「" + entry.title + "」");
+    actions.append(dismiss);
+  }
+  panel.append(actions, content);
+  if (!content.childElementCount) content.append(element("p", "这条记录没有可显示的面经正文。", "workspace-meta"));
+}
+
+export async function openWorkspaceMemory(dotID = state.dot, { selectedID, filter = "all", query = "" } = {}) {
+  if (!["zhuma", "review", "resume"].includes(dotID)) dotID = $("workspace-select").value;
+  const request = ++workspaceRequest;
+  const generation = state.generation;
+  const list = $("workspace-items");
+  const detail = $("workspace-detail");
+  const filters = $("workspace-filters");
+  const search = $("workspace-search");
+  const register = $("workspace-register");
+  const workspaceHash = "#memory/" + dotID;
+  const rememberWorkspace = () => {
+    history.replaceState({ workspaceMemory: { selectedID, filter, query: search.value } }, "", "/" + workspaceHash);
+  };
+  setPage("memory");
+  $("workspace-select").value = dotID;
+  $("workspace-dot-badge").replaceChildren(dotIcon(dotID));
+  $("workspace-feedback").textContent = "";
+  register.hidden = dotID !== "zhuma";
+  register.onclick = () => registerRepository(() => openWorkspaceMemory("zhuma"));
+  search.value = query;
+  rememberWorkspace();
+  search.disabled = true;
+  search.oninput = null;
+  filters.replaceChildren();
+  list.replaceChildren(element("p", "正在加载…", "memory-empty"));
+  detail.replaceChildren();
+  const current = () => request === workspaceRequest &&
+    generation === state.generation && location.hash === workspaceHash && !$("workspace-memory").hidden;
+  let data;
+  try {
+    data = await api("/api/workspace-memory/" + dotID);
+  } catch {
+    if (current()) list.replaceChildren(button("加载失败，点击重试",
+      () => openWorkspaceMemory(dotID, { selectedID, filter, query }), "memory-button"));
+    return;
+  }
+  if (!current()) return;
+
+  const entries = workspaceEntries(dotID, data);
+  const kinds = dotID === "zhuma" ? ["project", "missing"] :
+    dotID === "resume" ? ["resume"] : ["saved", "candidate"];
+  const drafts = new Map();
+  if (!kinds.includes(filter)) filter = "all";
+  let displayedEntry;
+  let filterButtons;
+
+  function renderList() {
+    const query = search.value.trim().toLocaleLowerCase();
+    const visible = entries.filter((entry) =>
+      (filter === "all" || entry.kind === filter) &&
+      (!query || [entry.title, entry.preview, entry.path, entry.interviewDate, entry.notes, entry.content,
+        entry.review?.quote, entry.review?.feedback, entry.review?.practice, entry.review?.summaryMarkdown,
+        ...(entry.review?.segments ?? []).map(({ analysis, quote }) => [analysis, quote].join(" ")),
+      ].some((value) => value?.toLocaleLowerCase().includes(query))),
+    );
+    const selected = visible.find(({ id }) => id === selectedID) ?? visible[0];
+    if (selected) selectedID = selected.id;
+    rememberWorkspace();
+    const rows = visible.map((entry) => {
+      const row = button(undefined, () => {
+        selectedID = entry.id;
+        renderList();
+        list.querySelector('[aria-pressed="true"]')?.focus();
+      }, "memory-entry");
+      row.setAttribute("aria-pressed", String(entry === selected));
+      row.append(memoryBadge(entry.kind), element("strong", entry.title));
+      if (entry.preview) row.append(element("span", entry.preview, "memory-preview"));
+      return row;
+    });
+    list.replaceChildren(...rows);
+    if (!rows.length) {
+      list.append(element("p", entries.length ? "没有匹配的记忆。" : "这个工作区还没有记忆。", "memory-empty"));
+    }
+    if (selected && displayedEntry === selected) return;
+    displayedEntry = selected;
+    detail.replaceChildren();
+    if (!selected) {
+      detail.append(element("p", entries.length ? "调整搜索或筛选后可查看详情。" : "有记忆条目后，可在这里查看详情。", "memory-empty"));
+      return;
+    }
+    const panel = element("article", undefined, "memory-detail-card");
+    panel.append(memoryBadge(selected.kind), element("h2", selected.title));
+    if (dotID === "zhuma") {
+      renderProjectDetail(panel, selected, drafts, (saved) => {
+        if (!current()) return;
+        selected.memory = saved;
+        selected.kind = saved.summary ? "project" : "missing";
+        selected.preview = saved.summary || selected.path;
+        renderFilters();
+        renderList();
+        if (displayedEntry === selected) panel.firstElementChild.replaceWith(memoryBadge(selected.kind));
+      });
+    } else if (dotID === "resume") {
+      panel.append(element("p", "简历日期　" + resumeDateFor(selected), "workspace-meta"));
+      appendResumeText(panel, selected.draft, selected.content);
+      panel.append(
+        button("编辑条目", () => openResumeSave(selected, selected, async () => {
+          if (current()) await openWorkspaceMemory("resume", { selectedID: selected.id, filter, query: search.value });
+        }), "memory-button"),
+        button("查看生成会话", () => openTask(selected.taskID), "memory-button"),
+      );
+    } else {
+      renderReviewDetail(panel, selected, () => {
+        if (current()) return openWorkspaceMemory("review", { selectedID: selected.id });
+      }, () => {
+        if (!current()) return;
+        const moveFocus = panel.contains(document.activeElement);
+        entries.splice(entries.indexOf(selected), 1);
+        renderFilters();
+        renderList();
+        if (moveFocus) (list.querySelector('[aria-pressed="true"]') ?? search).focus();
+        $("workspace-feedback").textContent = "已剔除「" + selected.title + "」。";
+      });
+    }
+    detail.append(panel);
+  }
+
+  function renderFilters() {
+    for (const [kind, node] of filterButtons) {
+      const count = kind === "all" ? entries.length : entries.filter((entry) => entry.kind === kind).length;
+      node.textContent = (workspaceKinds[kind] ?? "全部") + " (" + count + ")";
+      node.setAttribute("aria-pressed", String(kind === filter));
+    }
+  }
+  filterButtons = ["all", ...kinds].map((kind) => [kind, button(undefined, () => {
+    filter = kind;
+    renderFilters();
+    renderList();
+  }, "memory-button memory-filter")]);
+  filters.replaceChildren(...filterButtons.map(([, node]) => node));
+  search.disabled = false;
+  search.oninput = renderList;
+  renderFilters();
+  renderList();
+}
+
+async function memories() {
+  const list = await api("/api/memories");
+  const panel = element("div");
+  const content = element("textarea");
+  content.placeholder = "输入要保存为候选的内容";
+  content.setAttribute("aria-label", "记忆候选");
+  panel.append(
+    content,
+    button("添加候选", async () => {
+      await api("/api/memories", { content: content.value, scope: "user" });
+      await memories();
+    }),
+  );
+  for (const item of list) {
+    const card = element(
+      "div",
+      item.content + " · " + item.status,
+      "tool-card",
+    );
+    for (const action of item.status === "candidate"
+      ? ["approve", "revoke"]
+      : item.status === "active"
+        ? ["revoke"]
+        : []) {
+      card.append(
+        button(action === "approve" ? "确认记忆" : "撤销", async () => {
+          await api("/api/memories/" + item.id + "/" + action, {});
+          await memories();
+        }),
+      );
+    }
+    panel.append(card);
+  }
+  showDialog("记忆库", panel);
+}
+
+export function bindMemory() {
+  $("memories").onclick = () => openWorkspaceMemory();
+  $("shared-memories").onclick = () => perform(memories);
+  $("workspace-select").onchange = (event) => openWorkspaceMemory(event.currentTarget.value);
+}
