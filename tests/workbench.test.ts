@@ -142,6 +142,18 @@ test(
       const registered = await post("/api/repositories", { path });
       assert.equal(registered.statusCode, 200, registered.body);
       const repo = registered.json();
+      const catalog = (await post("/api/tasks", {
+        mode: "inspect", prompt: "你现在能够识别哪些项目？",
+      })).json() as Task;
+      assert.equal(catalog.repositoryID, null);
+      assert.equal((await post("/api/tasks/" + catalog.id + "/runs", {})).statusCode, 202);
+      const listed = await wait(catalog);
+      assert.equal(listed.status, "completed");
+      assert.ok(listed.receipt?.conclusion.includes(repo.repository.name));
+      assert.deepEqual(listed.receipt?.citations, []);
+      const catalogRun = (await get("/api/tasks/" + catalog.id)).json().run;
+      assert.equal(catalogRun.usage.requests, 0);
+      assert.equal(catalogRun.usage.totalTokens, 0);
       const [match] = await git.search(
         repo.repository,
         repo.commitSha,

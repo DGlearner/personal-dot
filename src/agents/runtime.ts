@@ -10,6 +10,8 @@ import { searchMemory } from "../tools/search-memory.js";
 import { awaitingInput, type DotDefinition, type PreparedDot } from "./definition.js";
 import { dots } from "./index.js";
 import { reviewEvidence } from "./interview-review/index.js";
+import { asksForRegisteredProjects } from "./zhuma/project-list.js";
+import { asksForProjectOverview, readProjectOverview } from "./zhuma/project-overview.js";
 import { isInterviewMaterial, isInterviewRegenerationRequest } from "./interview-review/index.js";
 import { confirmedReviewDraft, isReviewConfirmation, saveReviewMemory } from "./interview-review/memory.js";
 import {
@@ -229,6 +231,36 @@ export class DotRuntime {
             baselineDirtyPaths: task.baselineDirtyPaths, editedPaths: task.editedPaths });
         }
         await this.git.assertHead(task);
+      }
+      if (task.mode === "inspect" && asksForRegisteredProjects(answer ?? task.prompt)) {
+        const names = [...new Set(this.store.list<Repository>("repository").map(({ name }) => name))];
+        const conclusion = names.length
+          ? "当前已登记 " + names.length + " 个项目。\n\n" + names.map((name) => "• " + name).join("\n")
+          : "当前还没有登记项目。可以在右侧登记本地 Git 仓库或公开 GitHub 仓库。";
+        event("assistant", { text: conclusion });
+        return finish("completed", { runID: run.id, conclusion, citations: [], gaps: [] });
+      }
+      if (task.mode === "inspect" && task.repositoryID && task.baseCommitSha) {
+        const repository = this.store.require<Repository>("repository", task.repositoryID);
+        if (asksForProjectOverview(answer ?? task.prompt, repository.name)) {
+          const overview = await readProjectOverview(
+            this.git, repository, task.baseCommitSha, sourceOnly ?? task.readScope ?? ".", signal,
+          );
+          if (overview) {
+            const conclusion = "根据项目入口文档，" + repository.name + " 的主要功能如下。";
+            event("assistant", { text: conclusion });
+            return finish("completed", {
+              runID: run.id, conclusion, ...overview,
+              gaps: ["依据为入口文档。实现细节和测试覆盖可以按模块进一步查证。"],
+            });
+          }
+          return finish("awaiting_user", {
+            runID: run.id,
+            conclusion: "当前查证范围内没有找到可用于概览的项目入口文档。",
+            citations: [],
+            gaps: ["可以扩大查证目录，或指定要了解的模块。"],
+          }, "EVIDENCE_REQUIRED");
+        }
       }
       const reply = dot.immediateReply?.(task, answer);
       if (reply) {

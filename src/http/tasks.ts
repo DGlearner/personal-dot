@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { Type } from "typebox";
 import type { DotRuntime } from "../agents/runtime.js";
+import { asksForRegisteredProjects } from "../agents/zhuma/project-list.js";
 import type { Store } from "../infra/db.js";
 import { repoPath, repoReadPath, type GitWorkspace } from "../infra/git.js";
 import type { ChatGroup, CustomDot, Repository, Task } from "../types.js";
@@ -76,10 +77,11 @@ export function registerTaskRoutes(
         if (args.customDotID) store.require<CustomDot>("custom_dot", args.customDotID);
         const group = args.groupID ? store.require<ChatGroup>("chat_group", args.groupID) : undefined;
         if (group && !group.memberIDs.includes(args.customDotID ?? dotID)) throw new Error("FORBIDDEN");
-        if (args.mode === "inspect" && !args.repositoryID)
+        if (args.mode === "inspect" && !args.repositoryID && !asksForRegisteredProjects(args.prompt))
           throw new Error("REPOSITORY_REQUIRED");
         const repository = args.mode === "review" || args.mode === "chat" ||
-          (args.mode === "resume" && !args.repositoryID)
+          (args.mode === "resume" && !args.repositoryID) ||
+          (args.mode === "inspect" && !args.repositoryID && asksForRegisteredProjects(args.prompt))
           ? null
           : store.require<Repository>("repository", args.repositoryID ?? "");
         const sha = repository && args.mode !== "resume"
