@@ -33,6 +33,7 @@ export const toolLabels = {
   list_repo_files: "查看仓库文件",
   search_repo: "搜索源码",
   read_repo_lines: "阅读源码",
+  find_repo_evidence: "查找相关源码片段",
   record_evidence: "整理查证依据",
   read_worktree_file: "读取待修改文件",
   apply_patch: "修改文件",

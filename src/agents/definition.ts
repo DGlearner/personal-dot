@@ -40,6 +40,7 @@ export type PreparedDot = {
   handoff?: Receipt;
   promptContext?: Record<string, unknown>;
   systemInstructions?: string;
+  evidenceAvailable?: () => boolean;
   shouldEnd: () => boolean;
   receipt: (answerText: string) => Receipt;
   partialReceipt?: (answerText: string) => Receipt;

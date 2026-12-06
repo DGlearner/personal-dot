@@ -30,13 +30,21 @@ export function readRepoLines(
         endLine,
         signal,
       );
-      const { text, ...location } = read;
-      const kind = /(?:^|\/)(?:tests?|__tests__|specs?)(?:\/|$)|(?:\.|_)test\.|(?:^|\/)test_/i.test(location.path)
-        ? "test" : /(?:^|\/)docs\/|\.(?:md|rst|adoc)$/i.test(location.path)
-          ? "documentation" : "implementation";
-      const citation: Citation = { ...location, evidenceID: id(), kind };
-      observed.set(citation.evidenceID, citation);
-      return { ...citation, text };
+      return citeRead(read, observed);
     },
   );
+}
+
+export function citeRead(read: Awaited<ReturnType<GitWorkspace["readLines"]>>, observed: Map<string, Citation>) {
+  const { text, ...location } = read;
+  const kind = /(?:^|\/)(?:tests?|__tests__|specs?)(?:\/|$)|(?:\.|_)test\.|(?:^|\/)test_/i.test(location.path)
+    ? "test" : /(?:^|\/)docs\/|\.(?:md|rst|adoc)$/i.test(location.path)
+      ? "documentation" : "implementation";
+  const existing = [...observed.values()].find((cite) =>
+    cite.path === location.path && cite.commitSha === location.commitSha &&
+    cite.startLine <= location.startLine && cite.endLine >= location.endLine);
+  if (existing && existing.contentDigest === location.contentDigest) return { ...existing, text };
+  const citation: Citation = { ...location, evidenceID: id(), kind };
+  observed.set(citation.evidenceID, citation);
+  return { ...citation, text };
 }

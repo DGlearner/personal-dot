@@ -12,10 +12,11 @@ import { dots } from "./index.js";
 import { reviewEvidence } from "./interview-review/index.js";
 import { asksForRegisteredProjects } from "./zhuma/project-list.js";
 import { asksForProjectOverview, readProjectOverview } from "./zhuma/project-overview.js";
-import { isInterviewMaterial, isInterviewRegenerationRequest } from "./interview-review/index.js";
+import { isComponentLookup, needsInspectHistory } from "./zhuma/lookup-intent.js";
+import { isInterviewMaterial, requestsInterviewReview } from "./interview-review/index.js";
 import { confirmedReviewDraft, isReviewConfirmation, saveReviewMemory } from "./interview-review/memory.js";
 import {
-  breakdownMinLength, breakDownInterview, groupInterviewSegments,
+  breakDownInterview, groupInterviewSegments,
   interviewGroupNumber, interviewRevisionNumber, reviseInterviewSegments,
 } from "./interview-review/breakdown.js";
 import { compactContext, contextBudget, contextDestination, estimateContext, restoreConversation, type SessionContext } from "./session-context.js";
@@ -281,7 +282,10 @@ export class DotRuntime {
         if (saved && saved.taskID === task.id)
           return finish("completed", { runID: run.id, conclusion: "已收录「" + saved.title + "」。",
             citations: [], gaps: [], savedReviewID: saved.id });
-        const draft = confirmedReviewDraft(task.id, history);
+        const structured = last && this.store.reviewCandidates(task.id).find(({ id, review }) =>
+          id === last.id && review.breakdown?.groups?.length &&
+          !this.store.get("workspace_review_dismissed", id));
+        const draft = structured || confirmedReviewDraft(task.id, history);
         if (draft)
           return finish("completed", {
             runID: run.id, conclusion: "已将「" + draft.title + "」保存到工作区记忆。",
@@ -330,11 +334,9 @@ export class DotRuntime {
           old.breakdown?.mode === "partial" ? ["partial"] : gaps);
         return finish("completed", { runID: run.id, conclusion: review.feedback, citations: [], gaps, review });
       }
-      const labeledAnswer = /(?:候选人|我|candidate)\s*[:：]\s*\S/i.test(interviewText);
-      const submittedTranscript = interviewMaterial && (interviewText.length >= breakdownMinLength || (live && labeledAnswer));
-      const regenerate = task.mode === "review" && !submittedTranscript && answer && isInterviewRegenerationRequest(answer);
+      const wantsReview = task.mode === "review" && requestsInterviewReview(interviewText);
       const priorTranscript = previousBreakdown?.review.breakdown?.sourceText;
-      const transcript = submittedTranscript ? interviewText : regenerate ? priorTranscript : undefined;
+      const transcript = interviewMaterial ? interviewText : wantsReview ? priorTranscript : undefined;
       if (transcript) {
         transition("executing");
         const timer = setTimeout(() => controller.abort(new Error("RUN_TIMEOUT")), budget.timeMs);
@@ -344,7 +346,12 @@ export class DotRuntime {
           (request) => event("model_requested", { request }),
         );
         signal.throwIfAborted();
-        return finish("completed", { runID: run.id, conclusion: review.feedback, citations: [], gaps, review });
+        const confirmation = review.breakdown.groups.length ? " 核对后可回复「确认」保存到工作区记忆。" : "";
+        return finish("completed", { runID: run.id, conclusion: review.feedback + confirmation, citations: [], gaps, review });
+      }
+      if (wantsReview) {
+        const question = "请贴上要复盘的面试转写或问答记录，我会按固定模板逐题整理。";
+        return finish("awaiting_user", { runID: run.id, conclusion: question, citations: [], gaps: [question] }, "USER_REQUIRED");
       }
       const execution = dot.prepare({
         task: sourceOnly ? { ...task, readScope: sourceOnly } : task,
@@ -374,8 +381,10 @@ export class DotRuntime {
         return finish(outcome.status, outcome.receipt, outcome.reason);
       }
       const session = this.sessionContext(task.id);
+      const question = answer ?? task.prompt;
+      const briefLookup = task.mode === "inspect" && isComponentLookup(question);
       const sharedTools = [
-        ...(sourceOnly ? [] : [searchMemory(this.store, task)]),
+        ...(sourceOnly || briefLookup ? [] : [searchMemory(this.store, task)]),
         askUser((question) => { pending = question; }),
       ];
       const specializedNames = new Set(execution.tools.map(({ name }) => name));
@@ -387,9 +396,16 @@ export class DotRuntime {
         ? this.store.require<CustomDot>("custom_dot", task.customDotID)
         : undefined;
       const directConversation = task.mode === "chat" || (task.mode === "resume" && !task.resumeInput) || (task.mode === "review" && !interviewMaterial && !task.handoffFrom);
-      const history = task.mode === "edit" || sourceOnly ? [] : restoreConversation(
-        this.store.conversationHistory(task.id, run.id), provider.model, Math.floor(limit / 2),
+      const keepInspectHistory = task.mode === "inspect" && needsInspectHistory(question);
+      const history = task.mode === "edit" || sourceOnly || (task.mode === "inspect" && !keepInspectHistory) ? [] : restoreConversation(
+        keepInspectHistory ? this.store.conversationHistory(task.id, run.id).slice(-4)
+          : this.store.conversationHistory(task.id, run.id),
+        provider.model, keepInspectHistory ? 1_500 : Math.floor(limit / 2),
       );
+      let estimatedInput = 0;
+      let inputMultiplier = 1;
+      let summarizing = false;
+      let searchedComponent = false;
       const loop = new Agent({
         sessionId: task.id,
         initialState: {
@@ -405,7 +421,7 @@ export class DotRuntime {
         transformContext: async (messages) => {
           const remaining = budget.tokens - usage.totalTokens;
           const target = task.mode === "inspect" && usage.requests < budget.requests && remaining >= 256
-            ? Math.min(limit, Math.max(0, remaining - 1_024))
+            ? Math.min(limit, Math.max(0, Math.floor((remaining - 1_024) / inputMultiplier)))
             : limit;
           const compacted = compactContext(messages, target);
           if (compacted.after > limit) {
@@ -421,19 +437,38 @@ export class DotRuntime {
         streamFn: (model, context, options) => {
           signal.throwIfAborted();
           const remaining = budget.tokens - usage.totalTokens;
+          estimatedInput = estimateContext(context.messages);
+          const plannedInput = Math.ceil(estimatedInput * inputMultiplier);
           const maxTokens = task.mode === "inspect"
-            ? Math.min(2048, remaining - estimateContext(context.messages))
+            ? Math.min(briefLookup ? 1024 : 2048, remaining - plannedInput)
             : 2048;
           if (usage.requests >= budget.requests || remaining < maxTokens || maxTokens < 256) {
             failure = "BUDGET_EXHAUSTED";
             throw new Error(failure);
           }
+          summarizing = (briefLookup && usage.requests > 0) ||
+            (task.mode === "inspect" && !!execution.evidenceAvailable?.() &&
+              (remaining < 10_000 || usage.requests >= budget.requests - 1));
+          const preferredTool = summarizing ? "record_evidence" : briefLookup ? "find_repo_evidence" : undefined;
           usage.requests++;
-          event("model_requested", { request: usage.requests });
+          event("model_requested", { request: usage.requests, estimatedInput, plannedInput, maxTokens });
+          const conversationOptions = directConversation || preferredTool ? directConversationOptions(model) : {};
           return provider.streamFn(model, context, {
             ...options,
             maxTokens,
-            ...(directConversation ? directConversationOptions(model) : {}),
+            ...conversationOptions,
+            ...(preferredTool ? {
+              async onPayload(payload: unknown) {
+                const adjusted = conversationOptions.onPayload?.(payload) ?? payload;
+                if (model.api !== "openai-completions" && model.api !== "openai-responses") return adjusted;
+                return {
+                  ...adjusted as Record<string, unknown>,
+                  tool_choice: model.api === "openai-completions"
+                    ? { type: "function", function: { name: preferredTool } }
+                    : { type: "function", name: preferredTool },
+                };
+              },
+            } : {}),
           });
         },
         beforeToolCall: async (context) => {
@@ -444,9 +479,15 @@ export class DotRuntime {
             failure = "TOOL_BUDGET_EXHAUSTED";
           if (failure || pending)
             return { block: true, reason: failure ?? "USER_REQUIRED" };
+          if (summarizing && context.toolCall.name !== "record_evidence")
+            return { block: true, reason: "本轮已进入总结，请用已有证据回答。" };
+          if (briefLookup && context.toolCall.name === "find_repo_evidence") {
+            if (searchedComponent) return { block: true, reason: "组件查证限一次搜索。" };
+            searchedComponent = true;
+          }
         },
         finishTurn: () =>
-          failure || pending || execution.shouldEnd()
+          failure || pending || summarizing || execution.shouldEnd()
             ? { action: "end" }
             : undefined,
       });
@@ -469,6 +510,11 @@ export class DotRuntime {
         if (item.type === "message_end" && item.message.role === "assistant") {
           stoppedForLength = item.message.stopReason === "length";
           recordModelUsage(usage, item.message.usage);
+          const { input, output, cacheRead, cacheWrite } = item.message.usage;
+          const actualInput = input + cacheRead + cacheWrite;
+          if (task.mode === "inspect" && estimatedInput > 0 && actualInput > 0)
+            inputMultiplier = Math.max(inputMultiplier, Math.min(2, actualInput / estimatedInput));
+          event("model_usage", { request: usage.requests, estimatedInput, input, output, cacheRead, cacheWrite });
           if (usage.totalTokens > budget.tokens) failure = "BUDGET_EXHAUSTED";
           const text = item.message.content
             .filter((part) => part.type === "text")
@@ -510,18 +556,18 @@ export class DotRuntime {
         } } : {}),
         question: task.mode === "resume" && task.resumeInput && task.receipt?.resumeQuestionnaire && !answer
           ? "根据刚提交的问卷生成项目简历条目。"
-          : (directConversation || (task.mode !== "edit" && task.status === "completed"))
+          : (task.mode === "inspect" || directConversation || (task.mode !== "edit" && task.status === "completed"))
           ? answer ?? task.prompt
           : task.prompt,
         ...(session.authorized ? { userSuppliedSessionNotes: session.notes } : {}),
         commit: task.baseCommitSha,
         ...(task.mode === "edit" ? { allowedPaths: task.allowedPaths } : {}),
-        ...(task.status !== "completed" && !directConversation ? { answer } : {}),
+        ...(task.mode !== "inspect" && task.status !== "completed" && !directConversation ? { answer } : {}),
         ...(task.mode === "edit" ? {
           acceptance: task.acceptance,
           constraints: task.constraints,
           previousValidationStatus: task.receipt?.test?.status,
-        } : { previousGaps: task.status === "completed" ? undefined : task.receipt?.gaps }),
+        } : { previousGaps: (task.mode === "inspect" && !keepInspectHistory) || task.status === "completed" ? undefined : task.receipt?.gaps }),
         handoff: execution.handoff,
       };
       await loop.prompt(JSON.stringify(sourceOnly
