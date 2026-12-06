@@ -42,8 +42,10 @@ export const zhuma: DotDefinition = {
       shouldEnd: () => findings !== undefined,
       receipt: (answerText) => ({
         runID: run.id,
-        conclusion: findings?.conclusion || answerText,
-        citations: findings?.citations ?? [],
+        conclusion: findings?.conclusion || answerText || (observed.size
+          ? "已读到以下源码。本轮还未形成可核对的结论。"
+          : "本轮还未找到足以形成结论的源码依据。"),
+        citations: findings?.citations ?? [...observed.values()].slice(0, 12),
         claims: findings?.claims,
         gaps: findings?.gaps ?? [],
       }),

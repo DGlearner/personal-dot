@@ -82,7 +82,7 @@ test("component lookup omits unrelated history and uses the second request to fi
         const request = ++requests;
         const payload = await options?.onPayload?.({}, model);
         let content: AssistantMessage["content"];
-        if (request === 1) {
+        if (request === 1 || request === 4) {
           assert.doesNotMatch(JSON.stringify(context.messages), /UNRELATED_TOPIC/);
           assert.deepEqual(payload, { tool_choice: { type: "function", function: { name: "find_repo_evidence" } } });
           content = [{ type: "toolCall", id: "find", name: "find_repo_evidence", arguments: { query: "fixture" } }];
@@ -98,11 +98,14 @@ test("component lookup omits unrelated history and uses the second request to fi
             type: "toolCall", id: "finish", name: "record_evidence",
             arguments: { claims: [{ conclusion: "它是演示用的常量。", evidenceIDs: [evidence[0].evidenceID] }], gaps: [] },
           }];
-        } else {
+        } else if (request === 3) {
           assert.match(JSON.stringify(context.messages), /它是演示用的常量/);
           content = [{ type: "text", text: "它在 answer.mjs 中定义。" }];
+        } else {
+          assert.deepEqual(payload, { tool_choice: { type: "function", function: { name: "record_evidence" } } });
+          content = [];
         }
-        const reason = request <= 2 ? "toolUse" : "stop";
+        const reason = request <= 2 || request === 4 ? "toolUse" : "stop";
         const stream = createAssistantMessageEventStream();
         stream.push({ type: "done", reason, message: {
           role: "assistant", content, timestamp: Date.now(), api: model.api, provider: model.provider, model: model.id,
@@ -141,7 +144,7 @@ test("component lookup omits unrelated history and uses the second request to fi
       }
       throw new Error("Lookup run timed out");
     }
-    const first = await ask("fixture 的作用是啥", "lookup-first");
+    const first = await ask("fixture作用", "lookup-first");
     assert.equal(first.status, "completed");
     assert.equal(first.receipt?.citations[0]?.path, "answer.mjs");
     assert.equal(requests, 2);
@@ -150,6 +153,11 @@ test("component lookup omits unrelated history and uses the second request to fi
     const followUp = await ask("刚才说的常量在哪里定义？", "lookup-next");
     assert.equal(followUp.status, "completed");
     assert.equal(requests, 3);
+    const incomplete = await ask("fixture用途", "lookup-incomplete");
+    assert.equal(incomplete.status, "awaiting_user");
+    assert.match(incomplete.receipt?.conclusion ?? "", /已读到以下源码/);
+    assert.equal(incomplete.receipt?.citations[0]?.path, "answer.mjs");
+    assert.equal(requests, 5);
   } finally {
     await app.close();
     store.close();
