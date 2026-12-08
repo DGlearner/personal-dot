@@ -6,25 +6,12 @@ import { object, string, tool } from "../../tools/tool.js";
 import { shortenHighlight } from "./revision.js";
 
 const projectEntrySkill = { id: "resume-project-entry", name: "简历项目条目" };
-const experienceSkills = {
-  personal: { id: "resume-personal-project", name: "个人项目经历" },
-  internship: { id: "resume-internship-project", name: "实习项目经历" },
-};
-
-function readSkill(id: string) {
-  const path = "skills/" + id + "/SKILL.md";
-  const source = new URL("./" + path, import.meta.url);
-  const checkout = new URL("../../../../src/agents/resume/" + path, import.meta.url);
-  return readFileSync(existsSync(source) ? source : checkout, "utf8")
-    .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "")
-    .trim();
-}
-
-const sharedInstructions = readSkill(projectEntrySkill.id);
-const experienceInstructions = {
-  personal: readSkill(experienceSkills.personal.id),
-  internship: readSkill(experienceSkills.internship.id),
-};
+const skillPath = "skills/" + projectEntrySkill.id + "/SKILL.md";
+const sourceSkill = new URL("./" + skillPath, import.meta.url);
+const checkoutSkill = new URL("../../../../src/agents/resume/" + skillPath, import.meta.url);
+const instructions = readFileSync(existsSync(sourceSkill) ? sourceSkill : checkoutSkill, "utf8")
+  .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "")
+  .trim();
 
 function requestsResumeDraft(message: string, hasMaterial: boolean) {
   const action = "(?:生成|写|写一段|起草|改写|重写|润色|整理|修改|更新)";
@@ -62,7 +49,7 @@ export const resume: DotDefinition = {
   capabilities: {
     description: "根据项目资料和本人贡献起草简历。",
     builtIn: ["贡献引用核对"],
-    skills: [experienceSkills.personal, experienceSkills.internship],
+    skills: [projectEntrySkill],
   },
   systemPrompt: "你是简历 Dot。普通问候和功能咨询直接回答。用户明确提出撰写简历项目经历，且还没有提供 resumeMaterial 时，调用 request_resume_questionnaire。收到问卷资料时生成项目条目。resumeMaterial 中包含用户确认的贡献和项目资料。",
   prepare({ task, run, store, answer }): ResumePreparation | RunOutcome {
@@ -194,7 +181,7 @@ export const resume: DotDefinition = {
       tools: [record],
       question: submittedQuestionnaire ? "根据刚提交的问卷生成项目简历条目。" : message,
       executionMode: "task",
-      systemInstructions: sharedInstructions + "\n\n" + experienceInstructions[experienceType] + collaborationInstructions + (previousDraft
+      systemInstructions: instructions + collaborationInstructions + (previousDraft
         ? "\n使用 previousResumeDraft 作为修订底稿。只改写用户指定的亮点，保留其余条目及证据。用 record_resume 再提交完整条目。"
         : ""),
       promptContext: {

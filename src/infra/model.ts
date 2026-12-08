@@ -91,9 +91,7 @@ export function fixtureModel(task: Task): PiModel {
       const personal = /个人项目|自研|课程项目/.test(currentQuestion);
       const internship = /实习项目|实习经历|实习时|实习的时候|实习期间/.test(currentQuestion);
       const fields: ToolCall["arguments"] = personal === internship ? {} : { experienceType: internship ? "internship" : "personal" };
-      content = /(?:写|生成|整理|润色|改写|起草).{0,18}(?:简历|项目经历|项目条目|个人项目|实习项目|实习经历)|(?:简历|项目经历|个人项目|实习项目|实习经历).{0,14}(?:怎么写|帮我写)/.test(currentQuestion)
-        ? call("request_resume_questionnaire", fields)
-        : [{ type: "text", text: "我可以帮你把项目贡献整理成简历条目。需要起草时告诉我。" }];
+      content = call("request_resume_questionnaire", fields);
     } else if (turn === 1 && tools.has("record_resume")) {
       const quote = task.resumeInput?.contribution.trim().slice(0, 240) ?? "";
       content = call("record_resume", {

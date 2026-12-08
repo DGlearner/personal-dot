@@ -261,7 +261,8 @@ function showResumeCopyNotice(button) {
     const rect = button.getBoundingClientRect();
     const gap = 6;
     const left = rect.left - notice.offsetWidth - gap;
-    notice.style.left = (left >= gap ? left : rect.right + gap) + "px";
+    const maxLeft = document.documentElement.clientWidth - notice.offsetWidth - gap;
+    notice.style.left = (left >= gap ? left : Math.max(gap, Math.min(rect.right + gap, maxLeft))) + "px";
     notice.style.top = (rect.top + rect.height / 2) + "px";
   }
   position();
