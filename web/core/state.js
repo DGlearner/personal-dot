@@ -1,6 +1,7 @@
 export const state = {
   dot: "zhuma",
   room: false,
+  groupDirectory: false,
   groupID: null,
   customDots: [],
   dotSettings: {},
@@ -43,6 +44,7 @@ export const toolLabels = {
   record_resume: "整理简历项目经历",
   record_review: "整理复盘反馈",
   ask_user: "整理待确认问题",
+  ask_dot: "询问群成员",
 };
 export const errors = {
   REVIEW_STALE: "差异或测试回执已改变，请重新核对。",

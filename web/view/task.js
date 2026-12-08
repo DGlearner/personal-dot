@@ -1,11 +1,12 @@
 import { api } from "../core/api.js";
 import { $, button, element, setPage, showDialog, showStatus } from "../core/dom.js";
 import { dotPath } from "../core/routes.js";
-import { runningStatuses, state, taskDot } from "../core/state.js";
+import { focusComposer, setComposerText } from "./composer.js";
+import { getDot, runningStatuses, state, taskDot } from "../core/state.js";
 import { section } from "./messages.js";
 import { createRunRenderer } from "./run-messages.js";
 import { dot, draft, renderDotSessions, renderSessionHeading } from "./sessions.js";
-import { closeTaskStream, loadTaskHistory, openTaskStream } from "./stream.js";
+import { closeTaskStream, loadTaskHistory, openTaskStream, replayTaskEvents } from "./stream.js";
 
 function applyTask(task) {
   state.task = task;
@@ -100,9 +101,9 @@ function scrollConversationToBottom(conversation) {
 }
 
 
-export async function start(taskID, answer, resumeQuestionnaire) {
+export async function start(taskID, answer, resumeQuestionnaire, mentionOptions) {
   const generation = state.generation;
-  const run = await api("/api/tasks/" + taskID + "/runs", { answer, resumeQuestionnaire });
+  const run = await api("/api/tasks/" + taskID + "/runs", { answer, resumeQuestionnaire, ...mentionOptions });
   if (generation !== state.generation) return;
   if (state.task?.id !== taskID || !state.stream || state.stream.readyState === EventSource.CLOSED) {
     await openTask(taskID);
@@ -114,6 +115,54 @@ export async function start(taskID, answer, resumeQuestionnaire) {
   scrollConversationToBottom($("conversation"));
 }
 
+export function openGroup(groupID, recipient = state.dot) {
+  const latest = state.tasks.find((task) => task.groupID === groupID);
+  return latest ? openTask(latest.id) : draft(recipient, { room: true, groupID });
+}
+
+export function renderGroupConversation(groupID, generation, activeTask) {
+  const conversation = $("conversation");
+  const group = state.groups.find(({ id }) => id === groupID);
+  const tasks = state.tasks.filter((task) => task.groupID === groupID);
+  if (activeTask && !tasks.some(({ id }) => id === activeTask.id)) tasks.push(activeTask);
+  tasks.sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+  const header = element("div", undefined, "group-members");
+  header.append(element("span", group?.memberIDs.map((id) => getDot(id)?.name ?? id).join(" · ") ?? ""));
+  if (group?.goal) header.append(element("p", group.goal));
+  conversation.replaceChildren(header);
+  if (!tasks.length) conversation.append(element("p", "直接发消息即可，也可以用 @ 指定 Dot。", "group-members"));
+  let activeTimeline;
+  for (const task of tasks) {
+    const active = task.id === activeTask?.id;
+    const timeline = element("section", undefined, "group-thread");
+    const controls = element("div", undefined, "group-thread-controls");
+    controls.append(element("span", "发给 " + (getDot(taskDot(task))?.name ?? "Dot")),
+      active ? element("span", "当前话题") : button("回复此任务", async () => {
+        await openTask(task.id);
+        if (state.task?.id === task.id) focusComposer();
+      }, "prompt-suggestion"));
+    conversation.append(timeline);
+    timeline.append(controls);
+    section("你", task.prompt, task.createdAt, undefined, timeline);
+    if (active) {
+      activeTimeline = timeline;
+      continue;
+    }
+    const pending = element("p", "正在加载消息…", "group-members");
+    timeline.append(pending);
+    void loadTaskHistory(task.id, generation).then((events) => {
+      if (state.generation !== generation) return;
+      const follow = conversationNearBottom(conversation);
+      pending.remove();
+      const render = createRunRenderer(task, (update) => update(), undefined, undefined, undefined, timeline);
+      replayTaskEvents(events, render);
+      if (follow) scrollConversationToBottom(conversation);
+    }).catch(() => { pending.textContent = "加载消息失败，请重新进入群聊。"; });
+  }
+  scrollConversationToBottom(conversation);
+  return activeTimeline;
+}
+
 export async function openTask(taskID) {
   const previousURL = location.href;
   const generation = closeTaskStream();
@@ -122,10 +171,18 @@ export async function openTask(taskID) {
   const { task } = await api("/api/tasks/" + taskID);
   if (generation !== state.generation || location.href !== previousURL) return;
   setPage("conversation");
-  history.replaceState(null, "", dotPath(taskDot(task), task.id));
-  state.room = false;
+  history.replaceState(null, "", task.groupID ? "/#group/" + task.groupID + "/" + task.id : dotPath(taskDot(task), task.id));
+  state.room = !!task.groupID;
+  state.groupDirectory = false;
   state.groupID = task.groupID ?? null;
-  if (state.task?.id !== task.id) $("prompt").value = "";
+  if (state.task?.id !== task.id) {
+    setComposerText("");
+    if (task.mode === "inspect" && !task.groupID && !task.repositoryID) {
+      $("repo").value = "";
+      $("ref").value = "";
+      $("read-scope").value = "";
+    }
+  }
   state.handoff = null;
   state.evidenceFrom = null;
   state.sessionStats = {
@@ -140,8 +197,11 @@ export async function openTask(taskID) {
   $("handoff-note").textContent = "";
   applyTask(task);
   const conversation = $("conversation");
-  conversation.replaceChildren();
-  section("你", task.prompt, task.createdAt);
+  const timeline = task.groupID ? renderGroupConversation(task.groupID, generation, task) : conversation;
+  if (!task.groupID) {
+    conversation.replaceChildren();
+    section("你", task.prompt, task.createdAt);
+  }
   // Streaming Markdown is rendered in an animation frame, after the SSE handler returns.
   const renderRunEvent = createRunRenderer(task, (render) => {
     if (generation !== state.generation) return;
@@ -152,8 +212,8 @@ export async function openTask(taskID) {
     draft("review", { room: true, groupID: task.groupID });
     state.evidenceFrom = { taskID: task.id, runID: receipt.runID, claimID: claim.id };
     $("handoff-note").textContent = "已选查证结论 · " + claim.conclusion.slice(0, 60);
-    $("prompt").value = "请根据这条查证结论给我一道面试追问。";
-    $("prompt").focus();
+    setComposerText("请根据这条查证结论给我一道面试追问。");
+    focusComposer();
   }, (receipt) => {
     draft("resume", { room: true, groupID: task.groupID });
     state.resumeSource = {
@@ -162,9 +222,9 @@ export async function openTask(taskID) {
       projectName: [...$("repo").options].find((option) => option.value === task.repositoryID)?.text ?? "",
     };
     $("handoff-note").textContent = "已关联本次筑码查证";
-    $("prompt").value = "根据查证回执生成项目简历条目";
+    setComposerText("根据查证回执生成项目简历条目");
     $("compose").requestSubmit();
-  }, (runID, fields) => start(taskID, undefined, { runID, fields }));
+  }, (runID, fields) => start(taskID, undefined, { runID, fields }), timeline);
   openTaskStream(taskID, generation, (event, replyText, replaying) => {
     const followReply = !replaying && conversationNearBottom(conversation);
     if (event.type === "run_started" || event.type === "run_stopped") {
@@ -211,7 +271,8 @@ export async function openTask(taskID) {
   }, events);
   renderSessionHeading();
   renderDotSessions();
-  scrollConversationToBottom(conversation);
+  if (task.groupID && timeline !== conversation.lastElementChild) timeline.scrollIntoView({ block: "start" });
+  else scrollConversationToBottom(conversation);
 }
 
 async function openDiff(task) {

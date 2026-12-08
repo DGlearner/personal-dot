@@ -1,19 +1,20 @@
-import { element } from "../core/dom.js";
+import { dotIcon, element } from "../core/dom.js";
 import { getDot, labels, state, taskDot, toolLabels } from "../core/state.js";
 import { appendMessageTime, flushMarkdown, renderMarkdown, renderReceipt, renderRunUsage, section } from "./messages.js";
 
 import { renderResumeQuestionnaire } from "./composer.js";
 
-export function createRunRenderer(task, renderFrame, selectClaim, resumeFrom, submitResumeQuestionnaire) {
+export function createRunRenderer(task, renderFrame, selectClaim, resumeFrom, submitResumeQuestionnaire, timeline) {
   const partialNodes = new Map();
   const replies = new Map();
   const progress = new Map();
   let questionnaireForm;
   let userText = task.prompt;
+  let initialUserMessage = timeline?.querySelector(".message.user");
   const assistantID = taskDot(task);
   const dotName = getDot(assistantID)?.name ?? "Dot";
   const assistantMessage = (text, createdAt) =>
-    section(dotName, text, createdAt, assistantID);
+    section(dotName, text, createdAt, assistantID, timeline);
   function showProgress(run, label) {
     if (!run) return;
     run.statusLabel.textContent = label;
@@ -47,7 +48,26 @@ export function createRunRenderer(task, renderFrame, selectClaim, resumeFrom, su
       questionnaireForm?.remove();
       questionnaireForm = undefined;
       if (event.data.answer) userText = event.data.answer;
-      if (event.data.answer) section("你", event.data.answer, event.createdAt);
+      const userMessage = event.data.answer
+        ? section("你", event.data.answer, event.createdAt, undefined, timeline)
+        : initialUserMessage;
+      initialUserMessage = undefined;
+      if (!event.data.autoClaim && event.data.mentions?.length && userMessage) {
+        const members = element("div", undefined, "group-recipients");
+        for (const id of event.data.mentions) {
+          const tag = element("span", undefined, "composer-mention");
+          tag.append(dotIcon(id, "mention-avatar"), element("span", "@" + (getDot(id)?.name ?? id)));
+          members.append(tag);
+        }
+        userMessage.lastElementChild.prepend(members);
+      }
+      if (task.groupID && userMessage) {
+        const respondents = event.data.mentions ?? [];
+        const claim = respondents.length > 1
+          ? respondents.map((id) => getDot(id)?.name ?? id).join("、") + "将分别回复"
+          : dotName + "负责最终回复";
+        userMessage.after(element("p", claim, "group-claim"));
+      }
       const node = assistantMessage("");
       const status = element("div", undefined, "reply-status");
       status.setAttribute("role", "status");
@@ -67,14 +87,24 @@ export function createRunRenderer(task, renderFrame, selectClaim, resumeFrom, su
       const reply = element("div");
       reply.hidden = true;
       node.lastElementChild.append(status, reply, details);
-      const run = { status, statusLabel, reply, details, summary, steps, activeTools: new Map(), hasReply: false };
+      const run = { node, status, statusLabel, reply, details, summary, steps, activeTools: new Map(), hasReply: false };
       progress.set(event.runID, run);
       showProgress(run, event.data.revalidate ? "正在重新验证" : "正在生成回复");
     }
     const activeRun = progress.get(event.runID);
     if (event.type === "model_requested") {
-      addStep(activeRun, event.data.request > 1 ? "根据已有结果继续处理" : "开始生成回复");
-      showProgress(activeRun, "正在生成回复");
+      const { phase, start, end, retry, batch, total, request } = event.data;
+      if (phase === "extract") {
+        const label = retry ? "重试拆分转写" : "拆分转写";
+        addStep(activeRun, label + " · 第 " + start + "–" + end + " 字符");
+        showProgress(activeRun, "正在" + label);
+      } else if (phase === "assess") {
+        addStep(activeRun, "生成问答点评 · 第 " + batch + "/" + total + " 批");
+        showProgress(activeRun, "正在生成问答点评");
+      } else {
+        addStep(activeRun, request > 1 ? "调用模型 · 第 " + request + " 次" : "开始生成回复");
+        showProgress(activeRun, "正在生成回复");
+      }
     } else if (event.type === "model_analyzing") {
       showProgress(activeRun, "正在分析问题");
     } else if (event.type === "tool_started" && activeRun) {
@@ -90,6 +120,17 @@ export function createRunRenderer(task, renderFrame, selectClaim, resumeFrom, su
       step.textContent = label + " · " + result + elapsed;
       activeRun.activeTools.delete(event.data.callID);
       showProgress(activeRun, "正在整理结果");
+    } else if (event.type === "dot_question" || event.type === "dot_answer") {
+      const { from, to, question, answer } = event.data;
+      const sender = getDot(from)?.name ?? from;
+      const recipient = getDot(to)?.name ?? to;
+      const label = event.type === "dot_question" ? sender + "向" + recipient + "请求材料"
+        : to === "user" ? sender + " · 独立回复" : sender + "为" + recipient + "提供材料";
+      const message = section(label, "", event.createdAt, from, timeline);
+      message.classList.add("group-exchange");
+      renderMarkdown(message.lastElementChild, question ?? answer ?? "");
+      if (activeRun && !activeRun.hasReply) message.after(activeRun.node);
+      if (event.type === "dot_question") showProgress(activeRun, "正在等" + (getDot(to)?.name ?? to) + "回复");
     } else if (event.type === "context_compacted") {
       addStep(activeRun, "整理上下文");
     } else if (event.type === "sandbox_finished") {
@@ -137,7 +178,7 @@ export function createRunRenderer(task, renderFrame, selectClaim, resumeFrom, su
             state.groups.find(({ id }) => id === task.groupID)?.memberIDs.includes("review")
             ? (claim) => selectClaim(receipt, claim) : undefined,
         });
-      if (receipt?.resumeQuestionnaire && lastReply) {
+      if (receipt?.resumeQuestionnaire && lastReply && submitResumeQuestionnaire) {
         questionnaireForm = renderResumeQuestionnaire(receipt.resumeQuestionnaire, userText,
           (fields) => submitResumeQuestionnaire(receipt.runID, fields));
         lastReply.append(questionnaireForm);

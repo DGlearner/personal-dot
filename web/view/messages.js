@@ -46,7 +46,7 @@ export function appendMessageTime(role, createdAt) {
   role.append(time);
 }
 
-export function section(label, text, createdAt, dotID) {
+export function section(label, text, createdAt, dotID, timeline = $("conversation")) {
   const article = element("article", undefined, "message");
   if (label === "你") article.classList.add("user");
   const role = element("div", undefined, "role");
@@ -54,7 +54,7 @@ export function section(label, text, createdAt, dotID) {
   role.append(element("span", label));
   appendMessageTime(role, createdAt);
   article.append(role, element("div", text, "bubble"));
-  $("conversation").append(article);
+  timeline.append(article);
   return article;
 }
 

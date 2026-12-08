@@ -1,27 +1,28 @@
 import { api } from "../core/api.js";
 import { $, button, dotIcon, element, setPage, showDialog } from "../core/dom.js";
 import { dotPath } from "../core/routes.js";
-import { availableDots, dotModel, getDot, getGroup, labels, runningStatuses, state, taskDot } from "../core/state.js";
+import { setComposerText } from "./composer.js";
+import { dotModel, getDot, getGroup, labels, runningStatuses, state, taskDot } from "../core/state.js";
 import { renderDotPanel } from "./dot-panel.js";
 import { closeTaskStream } from "./stream.js";
-import { openTask } from "./task.js";
+import { openGroup, openTask, renderGroupConversation } from "./task.js";
 
 export function dot(id) {
   state.dot = id;
-  $("dot-sessions").dataset.sessionDot = id;
   $("conversation-page").dataset.sessionDot = id;
   const group = getGroup();
-  const members = availableDots().filter((entry) => !group || group.memberIDs.includes(entry.id));
-  $("recipient").replaceChildren(...members.map((entry) => new Option(entry.name, entry.id)));
-  $("recipient").value = id;
-  $("recipient-field").hidden = !state.room;
-  for (const button of document.querySelectorAll("[data-group]")) {
-    if (button.dataset.group === state.groupID) button.setAttribute("aria-current", "page");
-    else button.removeAttribute("aria-current");
-  }
-  if (!state.room) $("room").removeAttribute("aria-current");
-  if (state.room && !group) $("room").setAttribute("aria-current", "page");
+  const browsingGroups = state.groupDirectory || !!group;
+  $("dot-sessions").dataset.sessionDot = browsingGroups ? "group" : id;
+  if (browsingGroups) $("room").setAttribute("aria-current", "page");
   else $("room").removeAttribute("aria-current");
+  $("compose").hidden = state.groupDirectory;
+  $("group-prompt").hidden = !group;
+  $("prompt").hidden = !!group;
+  $("mention-picker").hidden = true;
+  $("group-routing-feedback").hidden = true;
+  $("session-list-title").textContent = browsingGroups ? "群聊会话" : "会话";
+  $("new-task").textContent = browsingGroups ? "＋ 新建群聊" : "＋ 新建会话";
+  $("new-group-topic").hidden = !group || !state.task;
   for (const button of document.querySelectorAll("[data-dot]")) {
     const active = !state.room && button.dataset.dot === id;
     button.classList.toggle("active", active);
@@ -30,11 +31,12 @@ export function dot(id) {
   }
   $("eyebrow").textContent = group ? group.memberIDs.length + " 位成员" : state.room ? "群聊" : "单独会话";
   $("title").textContent = state.room
-    ? group?.name ?? "协作群"
+    ? group?.name ?? (state.groupDirectory ? "群聊" : "协作群")
     : getDot(id)?.name ?? "Dot";
+  $("show-history").hidden = browsingGroups;
   const task = state.task;
-  $("code-fields").hidden = !!task || id !== "zhuma";
-  $("prompt").required = true;
+  $("code-fields").hidden = Boolean(task?.repositoryID || task?.groupID) || id !== "zhuma";
+  $("prompt").required = !group;
   $("read-scope").parentElement.hidden = !!task || id !== "zhuma";
   const recipientName = getDot(id)?.name ?? "Dot";
   if (id === "resume") {
@@ -52,6 +54,11 @@ export function dot(id) {
     else if (task.mode === "edit") unavailable = "历史修改任务仅供查看";
     $("prompt").placeholder = unavailable || "继续和" + recipientName + "对话";
   }
+  if (group && !task) $("prompt").placeholder = "在群聊中发消息，可用 @ 指定 Dot";
+  const composerContext = $("composer-task-context");
+  const replyInProgress = task && runningStatuses.includes(task.status);
+  composerContext.textContent = group && replyInProgress ? "正在回复 · " + sessionTitle(task) : group && !task ? "新话题" : "";
+  composerContext.hidden = !composerContext.textContent;
   $("send").disabled = !!unavailable;
   renderPromptSuggestions({ id, task, unavailable });
   renderSessionHeading();
@@ -83,11 +90,7 @@ function renderPromptSuggestions({ id, task, unavailable }) {
 
   for (const [label, text = label] of examples) {
     const suggestion = button(label, () => {
-      const prompt = $("prompt");
-      prompt.value = prompt.value.trim() ? prompt.value + "\n\n" + text : text;
-      prompt.focus();
-      const end = prompt.value.length;
-      prompt.setSelectionRange(end, end);
+      setComposerText(text, true);
     }, "prompt-suggestion");
     suggestion.disabled = Boolean(unavailable);
     suggestions.append(suggestion);
@@ -110,9 +113,10 @@ export function renderSessionHeading() {
   name.textContent = title;
   name.title = title;
   $("session-status").hidden = !state.task;
-  $("show-task-actions").hidden = !state.task && state.dot !== "zhuma";
-  $("show-task-actions").textContent = state.task ? "任务操作" : "任务配置";
-  $("task-configuration").hidden = Boolean(state.task) || state.dot !== "zhuma";
+  $("show-task-actions").hidden = state.groupDirectory || (!state.task && state.dot !== "zhuma");
+  const canSelectRepository = state.dot === "zhuma" && !state.task?.repositoryID && !state.task?.groupID;
+  $("show-task-actions").textContent = canSelectRepository ? "任务配置" : state.dot === "zhuma" ? "项目" : "任务操作";
+  $("task-configuration").hidden = !canSelectRepository;
   $("eyebrow").hidden = !!stats;
   summary.hidden = !stats;
   $("model").hidden = !!stats;
@@ -162,11 +166,33 @@ function renameSession(task) {
   name.select();
 }
 
+const sessionPageSize = 5;
+const sessionLimits = new Map();
+
 export function renderDotSessions() {
-  $("tasks").hidden = state.room;
-  const entries = state.tasks.filter((task) =>
-    taskDot(task) === state.dot && (task.groupID ?? null) === state.groupID,
-  ).map((task) => {
+  const browsingGroups = state.groupDirectory || !!state.groupID;
+  const list = $("tasks");
+  const more = $("show-more-sessions");
+  const items = browsingGroups ? state.groups :
+    state.tasks.filter((task) => !state.room && taskDot(task) === state.dot && !task.groupID);
+  const currentID = browsingGroups ? state.groupID : state.task?.id;
+  const key = browsingGroups ? "groups" : state.dot;
+  const currentIndex = items.findIndex(({ id }) => id === currentID);
+  const limit = Math.max(sessionLimits.get(key) ?? sessionPageSize, currentIndex + 1);
+  const visible = items.slice(0, limit);
+
+  const groups = (browsingGroups ? visible : []).map((group) => {
+    const entry = button(undefined, () => openGroup(group.id), "nav session-link group-session-link");
+    entry.title = group.name;
+    if (state.groupID === group.id) entry.setAttribute("aria-current", "page");
+    const icon = element("span", undefined, "dot-icon room-icon session-badge");
+    icon.setAttribute("aria-hidden", "true");
+    entry.append(icon, element("span", group.name, "session-title"));
+    return entry;
+  });
+  $("group-count").hidden = !browsingGroups;
+  $("group-count").textContent = browsingGroups ? `${items.length} 个群聊` : "";
+  const entries = (browsingGroups ? [] : visible).map((task) => {
     const title = sessionTitle(task);
     const entry = button(undefined, () => openTask(task.id), "nav session-link");
     const badge = dotIcon(state.dot, "session-badge");
@@ -191,9 +217,18 @@ export function renderDotSessions() {
     row.append(entry, edit);
     return row;
   });
-  $("tasks").replaceChildren(...entries);
+  list.hidden = !items.length;
+  list.replaceChildren(...groups, ...entries);
+  more.hidden = items.length <= limit;
+  more.onclick = () => {
+    sessionLimits.set(key, limit + sessionPageSize);
+    renderDotSessions();
+    const row = list.children[limit];
+    const firstNew = row?.matches("button") ? row : row?.querySelector(".session-link");
+    firstNew?.focus();
+  };
 }
-export function draft(id = state.dot, { room = false, showHistory = false, groupID = null } = {}) {
+export function draft(id = state.dot, { room = false, showHistory = false, groupID = null, groupDirectory = false } = {}) {
   state.resumeSource = null;
   setPage("conversation");
   state.task = null;
@@ -202,18 +237,33 @@ export function draft(id = state.dot, { room = false, showHistory = false, group
   state.evidenceFrom = null;
   state.room = room;
   state.groupID = groupID;
+  state.groupDirectory = groupDirectory;
   const group = getGroup();
-  $("prompt").value = "";
+  setComposerText("");
+  if (!group && id === "zhuma") {
+    $("repo").value = "";
+    $("ref").value = "";
+    $("read-scope").value = "";
+  }
   dot(group && !group.memberIDs.includes(id) ? group.memberIDs[0] : id);
   $("handoff-note").textContent = "";
-  closeTaskStream();
-  const page = group ? "/#group/" + group.id : room ? "/#room/" + state.dot : dotPath(state.dot);
-  history.replaceState(room ? { recipient: state.dot, showHistory } : null, "", page);
+  const generation = closeTaskStream();
+  const page = groupDirectory ? "/#groups" : group ? "/#group/" + group.id : room ? "/#room/" + state.dot : dotPath(state.dot);
+  history.replaceState(room ? { recipient: state.dot, showHistory, newTopic: !!group } : null, "", page);
   $("status").textContent = "暂无任务";
   $("status").parentElement.removeAttribute("data-status");
   $("task-actions").replaceChildren();
+  if (group) {
+    renderGroupConversation(group.id, generation);
+    return;
+  }
+  if (groupDirectory) {
+    const message = state.groups.length ? "从左侧选择一个群聊" : "还没有群聊，点击「新建群聊」开始";
+    $("conversation").replaceChildren(element("p", message, "empty-state"));
+    return;
+  }
   if (room) {
-    renderRoom(showHistory || !!group);
+    renderRoom(showHistory);
     return;
   }
   const empty = element("div", undefined, "empty-state");

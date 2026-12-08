@@ -19,11 +19,10 @@ export async function loadTaskHistory(taskID, generation) {
   return history;
 }
 
-export function openTaskStream(taskID, generation, onEvent, history = []) {
-  state.cursor = 0;
+function taskEventConsumer(onEvent) {
   const partial = new Map();
 
-  function consume(event, replaying) {
+  return (event, replaying) => {
     const { runID, data, type } = event;
     let reply;
     if (type === "text_delta") {
@@ -37,8 +36,17 @@ export function openTaskStream(taskID, generation, onEvent, history = []) {
       partial.delete(runID);
     }
     onEvent(event, reply, replaying);
-  }
+  };
+}
 
+export function replayTaskEvents(history, onEvent) {
+  const consume = taskEventConsumer(onEvent);
+  for (const event of history) consume(event, true);
+}
+
+export function openTaskStream(taskID, generation, onEvent, history = []) {
+  state.cursor = 0;
+  const consume = taskEventConsumer(onEvent);
   for (const event of history) {
     state.cursor = event.sequence;
     consume(event, true);

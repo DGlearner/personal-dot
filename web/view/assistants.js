@@ -10,13 +10,6 @@ export function renderAssistantDirectory() {
     document.querySelector('[data-dot="' + id + '"] strong').textContent =
       name ?? (id === "zhuma" ? "筑码" : "复盘");
   }
-  const groups = state.groups.map((group) => {
-    const entry = button(undefined, () => draft(state.dot, { room: true, groupID: group.id }), "nav room-link");
-    entry.dataset.group = group.id;
-    if (state.groupID === group.id) entry.setAttribute("aria-current", "page");
-    entry.append(element("span", "群", "dot-icon room-icon"), element("strong", group.name));
-    return entry;
-  });
   const dots = availableDots().filter(({ id }) => id !== "zhuma" && id !== "review").map(({ id, name }) => {
     const entry = button(undefined, () => openDot(id), "dot");
     entry.dataset.dot = id;
@@ -27,11 +20,10 @@ export function renderAssistantDirectory() {
     entry.append(dotIcon(id), element("strong", name));
     return entry;
   });
-  $("custom-groups").replaceChildren(...groups);
   $("custom-dots").replaceChildren(...dots);
 }
 
-export function createAssistant() {
+export function createAssistant(initialKind = "dot") {
   let kind = "dot";
   const panel = element("div");
   const tabs = element("nav", undefined, "create-tabs");
@@ -83,7 +75,7 @@ export function createAssistant() {
   tabs.append(dotTab, groupTab);
   fields.append(nameLabel, descriptionLabel, members);
   panel.append(tabs, fields);
-  selectKind("dot");
+  selectKind(initialKind);
 
   const message = element("p");
   message.setAttribute("role", "status");

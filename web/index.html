@@ -18,12 +18,10 @@
           <button class="nav" id="create-assistant" type="button" aria-haspopup="dialog"
             aria-label="新建 Dot 或群聊" title="新建 Dot / 群聊">＋</button>
         </div>
-        <div class="rail-label">群聊</div>
         <button class="nav room-link" id="room" type="button">
-          <span class="dot-icon room-icon">群</span><strong>协作群</strong>
+          <span class="dot-icon bot-icon room-nav-icon" aria-hidden="true"></span><strong>群聊</strong>
         </button>
-        <div id="custom-groups" class="rail-entries"></div>
-        <div class="rail-label">Dot</div>
+        <h2 class="rail-label rail-section-heading rail-section-dots"><span aria-hidden="true">✦</span>Dots</h2>
         <button class="dot active" data-dot="zhuma">
           <span class="dot-icon bot-icon bot-zhuma" aria-hidden="true"></span
           ><span><strong>筑码</strong><small>源码查证与修改</small></span>
@@ -35,10 +33,12 @@
         <div id="custom-dots" class="rail-entries"></div>
         <div id="dot-sessions">
           <div class="session-list-heading">
-            <div class="rail-label">会话</div>
+            <h2 class="rail-label rail-section-heading rail-section-sessions"><span aria-hidden="true">✦</span><span id="session-list-title">会话</span></h2>
             <button class="primary" id="new-task" type="button">＋ 新建会话</button>
           </div>
-          <nav id="tasks" aria-label="当前 Dot 的会话" hidden></nav>
+          <p id="group-count" class="session-group-count" hidden></p>
+          <nav id="tasks" aria-label="会话列表" hidden></nav>
+          <button id="show-more-sessions" type="button" aria-controls="tasks" hidden>Show more</button>
         </div>
         <div class="rail-footer">
           <div class="rail-status"><span class="status-dot"></span> 本地工作区</div>
@@ -71,6 +71,7 @@
             <button class="icon-button" id="show-task-actions" type="button" aria-controls="task-context"
               aria-expanded="false" hidden>任务配置</button>
             <button class="icon-button" id="show-history" type="button">任务记录</button>
+            <button class="icon-button" id="new-group-topic" type="button" hidden>新话题</button>
             <button class="icon-button" id="toggle-dot-panel" type="button" aria-controls="task-context"
               aria-expanded="false">面板</button>
           </div>
@@ -78,13 +79,6 @@
         <section class="content">
           <div class="conversation" id="conversation" aria-live="polite"></div>
           <form id="compose" class="composer">
-            <label id="recipient-field" hidden>
-              发给
-              <select id="recipient">
-                <option value="zhuma">筑码</option>
-                <option value="review">面试复盘</option>
-              </select>
-            </label>
             <template id="resume-fields">
               <label>经历类型<select id="resume-experience" required>
                 <option value="">请选择经历类型</option>
@@ -106,12 +100,18 @@
               <label class="sr-only" for="prompt">消息内容</label>
               <textarea
                 id="prompt"
+                aria-controls="mention-picker"
                 rows="2"
                 required
                 placeholder="向筑码提问，或交代一项代码任务"
               ></textarea>
+              <div id="group-prompt" contenteditable="plaintext-only" role="textbox" aria-label="消息内容"
+                aria-multiline="true" aria-controls="mention-picker" data-placeholder="在群聊中发消息，可用 @ 指定 Dot" hidden></div>
+              <div id="mention-picker" class="mention-picker" role="group" aria-label="选择群聊成员" hidden></div>
+              <div id="group-routing-feedback" class="group-routing-feedback" role="status" hidden></div>
               <div class="composer-footer">
                 <div class="composer-hints">
+                  <span id="composer-task-context"></span>
                   <span id="handoff-note"></span>
                   <div id="prompt-suggestions" role="group" aria-label="常见问题"></div>
                 </div>

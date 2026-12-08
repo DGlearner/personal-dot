@@ -29,7 +29,16 @@ test("native frontend modules are served with their content types", async () => 
 
 test("task stream deduplicates replayed events and isolates replies across runs and sessions", async (t) => {
   const moduleURL = pathToFileURL(resolve("web/view/stream.js")).href;
-  const { closeTaskStream, openTaskStream } = await import(moduleURL);
+  const { closeTaskStream, openTaskStream, replayTaskEvents } = await import(moduleURL);
+  const historical: string[] = [];
+  replayTaskEvents([
+    { runID: "older", type: "text_delta", data: { delta: "部分" } },
+    { runID: "older", type: "text_delta", data: { delta: "回复" } },
+    { runID: "older", type: "run_stopped", data: {} },
+  ], (_event: unknown, reply?: string) => {
+    if (reply !== undefined) historical.push(reply);
+  });
+  assert.deepEqual(historical, ["部分", "部分回复"]);
   class TestSource {
     static instances: TestSource[] = [];
     closed = false;

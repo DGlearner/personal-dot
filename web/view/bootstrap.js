@@ -14,7 +14,7 @@ export async function bootstrap() {
     new Option("选择仓库", ""),
     ...data.repositories.map((repo) => new Option(repo.name, repo.id)),
   );
-  $("repo").value = chosen || data.repositories[0]?.id || "";
+  $("repo").value = data.repositories.some(({ id }) => id === chosen) ? chosen : "";
   state.tasks = data.tasks;
   state.customDots = data.customDots ?? [];
   state.groups = data.groups ?? [];

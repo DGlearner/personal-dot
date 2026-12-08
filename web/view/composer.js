@@ -1,8 +1,72 @@
 import { api } from "../core/api.js";
-import { $, perform, showDialog } from "../core/dom.js";
-import { state } from "../core/state.js";
+import { $, dotIcon, element, perform, showDialog } from "../core/dom.js";
+import { availableDots, getGroup, state, taskDot } from "../core/state.js";
 import { bootstrap } from "./bootstrap.js";
 import { start } from "./task.js";
+
+function groupMembers() {
+  const group = getGroup();
+  return group ? availableDots().filter(({ id }) => group.memberIDs.includes(id)) : [];
+}
+
+export function focusComposer() {
+  $(getGroup() ? "group-prompt" : "prompt").focus();
+}
+
+export function setComposerText(text, append = false) {
+  const input = $("prompt");
+  const editor = $("group-prompt");
+  if (!append) {
+    input.value = getGroup() ? "" : text;
+    editor.textContent = getGroup() ? text : "";
+  } else if (getGroup()) {
+    editor.append(document.createTextNode((editor.textContent.trim() ? "\n\n" : "") + text));
+  } else {
+    input.value += (input.value.trim() ? "\n\n" : "") + text;
+  }
+  if (!append) return;
+  focusComposer();
+  if (!getGroup()) input.setSelectionRange(input.value.length, input.value.length);
+  else {
+    const selection = document.getSelection();
+    selection.selectAllChildren(editor);
+    selection.collapseToEnd();
+  }
+}
+
+function editorText(node) {
+  if (node.nodeType === Node.TEXT_NODE) return node.textContent;
+  if (node.dataset?.member) return " @" + node.dataset.member + " ";
+  if (node.nodeName === "BR") return "\n";
+  const content = Array.from(node.childNodes, editorText).join("");
+  return node.matches?.("div:not(#group-prompt), p") ? "\n" + content : content;
+}
+
+function mentionAliases({ name, id }) {
+  const visibleName = document.querySelector(`[data-dot="${CSS.escape(id)}"] strong`)?.textContent;
+  return [...new Set([name, visibleName, id].filter(Boolean).flatMap((alias) =>
+    /dot$/i.test(alias) ? [alias] : [alias, alias + "Dot", alias + " Dot"],
+  ))];
+}
+
+function splitMentions(text) {
+  const aliases = groupMembers().flatMap((member) => mentionAliases(member).map((alias) => ({ alias, id: member.id })));
+  aliases.sort((a, b) => b.alias.length - a.alias.length);
+  const mentions = new Set();
+  let end = 0;
+  let body = "";
+  for (const { index } of text.matchAll(/[@＠]/g)) {
+    if (index < end || (index > 0 && /[\w.+-]/.test(text[index - 1]))) continue;
+    const suffix = text.slice(index + 1);
+    const match = aliases.find(({ alias }) => suffix.toLowerCase().startsWith(alias.toLowerCase()) &&
+      /^(?:[\s，,:：]|$)/.test(suffix.slice(alias.length)));
+    if (!match) continue;
+    mentions.add(match.id);
+    body += text.slice(end, index);
+    end = index + 1 + match.alias.length;
+  }
+  return { mentions: [...mentions], prompt: (body + text.slice(end)).trim().replace(/^[，,:：]+\s*/, "").trim() };
+}
 
 function knownResumeFields(text) {
   const personal = /个人项目|自研项目|课程项目/.test(text);
@@ -93,32 +157,161 @@ export function renderResumeQuestionnaire(seed, userText, submit) {
 }
 
 export function bindComposer() {
-  $("prompt").addEventListener("keydown", (event) => {
-    if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229)
+  const input = $("prompt");
+  const editor = $("group-prompt");
+  const picker = $("mention-picker");
+  const routingFeedback = $("group-routing-feedback");
+  const readDraft = () => getGroup() ? editorText(editor).trim() : input.value.trim();
+  let active = -1;
+  const closePicker = () => { picker.hidden = true; };
+  const refreshPicker = () => {
+    const members = groupMembers();
+    const selection = document.getSelection();
+    const node = selection?.anchorNode;
+    if (!members.length || !selection?.isCollapsed || node?.nodeType !== Node.TEXT_NODE || !editor.contains(node)) {
+      closePicker();
       return;
-    event.preventDefault();
-    if (!event.repeat && $("prompt").value.trim()) $("compose").requestSubmit();
+    }
+    const end = selection.anchorOffset;
+    const prefix = node.textContent.slice(0, end);
+    const start = Math.max(prefix.lastIndexOf("@"), prefix.lastIndexOf("＠"));
+    if (start < 0 || (start > 0 && /[\w.+-]/.test(prefix[start - 1]))) {
+      closePicker();
+      return;
+    }
+    const query = prefix.slice(start + 1).toLowerCase();
+    const matches = members.filter((member) => mentionAliases(member).some((alias) => alias.toLowerCase().startsWith(query)));
+    active = -1;
+    picker.replaceChildren(...matches.map(({ name, id }) => {
+      const option = document.createElement("button");
+      option.type = "button";
+      option.className = "mention-option";
+      option.append(dotIcon(id, "mention-avatar"), element("span", name));
+      option.addEventListener("mousedown", (event) => event.preventDefault());
+      option.onclick = () => {
+        if (!editor.contains(node)) return;
+        const chip = element("span", undefined, "composer-mention");
+        chip.contentEditable = "false";
+        chip.dataset.member = id;
+        chip.append(dotIcon(id, "mention-avatar"), element("span", "@" + name));
+        const space = document.createTextNode("\u00a0");
+        const range = document.createRange();
+        range.setStart(node, start);
+        range.setEnd(node, end);
+        range.deleteContents();
+        const replacement = document.createDocumentFragment();
+        replacement.append(chip, space);
+        range.insertNode(replacement);
+        editor.focus();
+        selection.collapse(space, 1);
+        closePicker();
+      };
+      return option;
+    }));
+    picker.hidden = !matches.length;
+  };
+  editor.addEventListener("input", (event) => {
+    if (!state.pending) routingFeedback.hidden = true;
+    if (!event.isComposing) refreshPicker();
   });
+  editor.addEventListener("compositionend", refreshPicker);
+  editor.addEventListener("click", refreshPicker);
+  $("compose").addEventListener("focusout", (event) => {
+    if (event.relatedTarget !== editor && !picker.contains(event.relatedTarget)) closePicker();
+  });
+  const handleKey = (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (!picker.hidden && event.key === "Escape") {
+      event.preventDefault();
+      closePicker();
+      return;
+    }
+    if (!picker.hidden && ["ArrowDown", "ArrowUp"].includes(event.key)) {
+      event.preventDefault();
+      const options = [...picker.children];
+      const direction = event.key === "ArrowDown" ? 1 : -1;
+      active = active === -1 ? (direction === 1 ? 0 : options.length - 1) : (active + direction + options.length) % options.length;
+      options.forEach((option, index) => option.toggleAttribute("data-active", index === active));
+      options[active].scrollIntoView({ block: "nearest" });
+      return;
+    }
+    if (event.key !== "Enter" || event.shiftKey) return;
+    event.preventDefault();
+    if (event.repeat) return;
+    if (!picker.hidden) {
+      picker.children[Math.max(active, 0)]?.click();
+      return;
+    }
+    if (readDraft()) $("compose").requestSubmit();
+  };
+  input.addEventListener("keydown", handleKey);
+  editor.addEventListener("keydown", handleKey);
   $("compose").onsubmit = (event) => {
     event.preventDefault();
     if (state.pending || $("send").disabled) return;
     perform(async () => {
-      const mode = state.dot === "zhuma" ? "inspect" :
-        ["review", "resume"].includes(state.dot) ? state.dot : "chat";
-      let prompt = $("prompt").value.trim();
+      const originalPrompt = readDraft();
+      if (!originalPrompt) return;
+      const group = getGroup();
+      const parsed = group ? splitMentions(originalPrompt) : { prompt: originalPrompt, mentions: [] };
+      let { prompt } = parsed;
       if (!prompt) return;
+      closePicker();
+      routingFeedback.hidden = true;
+      const generation = state.generation;
+      let autoRoute;
+      if (group && !parsed.mentions.length && !state.handoff && !state.evidenceFrom && !state.resumeSource) {
+        state.pending = true;
+        routingFeedback.textContent = "正在选择合适的 Dot…";
+        routingFeedback.hidden = false;
+        try {
+          autoRoute = await api("/api/groups/" + group.id + "/route", { message: prompt, taskID: state.task?.id });
+        } finally {
+          state.pending = false;
+          if (generation === state.generation) routingFeedback.hidden = true;
+        }
+        if (generation !== state.generation || readDraft() !== originalPrompt) return;
+        if (autoRoute.action === "clarify") {
+          routingFeedback.replaceChildren(element("span", "你希望哪位 Dot 接手？"), ...groupMembers().map(({ id, name }) => {
+            const choice = element("button", name, "prompt-suggestion");
+            choice.type = "button";
+            choice.onclick = () => {
+              setComposerText("@" + id + " " + originalPrompt);
+              $("compose").requestSubmit();
+            };
+            return choice;
+          }));
+          routingFeedback.hidden = false;
+          return;
+        }
+      }
+      const recipient = autoRoute?.ownerId ?? (parsed.mentions.includes(state.dot) ? state.dot : parsed.mentions[0] ?? state.dot);
+      const respondents = autoRoute?.respondentIds ?? parsed.mentions;
+      const mentionOptions = respondents.length || autoRoute ? {
+        mentions: respondents.length ? respondents : undefined,
+        mentionRepositoryID: recipient !== "zhuma" && respondents.includes("zhuma") ? $("repo").value || undefined : undefined,
+        autoClaim: autoRoute ? true : undefined,
+      } : undefined;
+      const mode = recipient === "zhuma" ? "inspect" :
+        ["review", "resume"].includes(recipient) ? recipient : "chat";
       const githubLink = mode === "inspect" && prompt
         .match(/https:\/\/github\.com\/[^\s<>，。！？、）》」】]+/gi)
         ?.map((link) => link.replace(/[),.;]+$/, ""))
         .find((link) => /^https:\/\/github\.com\/[\w-]+\/[\w.-]+(?:\/commit\/[a-f\d]{40})?\/?$/i.test(link));
-      const task = state.task;
-      const generation = state.generation;
+      const task = state.task && taskDot(state.task) === recipient && autoRoute?.action !== "new_task" ? state.task : null;
       if (task && !githubLink) {
         state.pending = true;
         try {
-          await start(task.id, prompt);
-          if (state.task?.id === task.id && $("prompt").value.trim() === prompt)
-            $("prompt").value = "";
+          const repositoryID = $("repo").value;
+          const runOptions = mode === "inspect" && !task.groupID && !task.repositoryID && repositoryID
+            ? { repositorySelection: {
+              repositoryID,
+              ref: $("ref").value.trim() || undefined,
+              readScope: $("read-scope").value.trim() || undefined,
+            } }
+            : mentionOptions;
+          await start(task.id, prompt, undefined, runOptions);
+          if (state.task?.id === task.id && readDraft() === originalPrompt) setComposerText("");
         } finally {
           state.pending = false;
         }
@@ -137,20 +330,20 @@ export function bindComposer() {
           const task = await api("/api/tasks", {
             mode,
             prompt,
-            customDotID: mode === "chat" ? state.dot : undefined,
+            customDotID: mode === "chat" ? recipient : undefined,
             groupID: state.groupID ?? undefined,
             repositoryID: mode === "inspect" ? repositoryID || undefined : undefined,
             resumeInput,
-            ref: mode === "inspect" && !githubLink ? $("ref").value.trim() || undefined : undefined,
+            ref: mode === "inspect" && repositoryID && !githubLink ? $("ref").value.trim() || undefined : undefined,
             handoffFrom: state.handoff || undefined,
             evidenceFrom: state.evidenceFrom || undefined,
-            readScope: mode === "inspect" ? $("read-scope").value.trim() || undefined : undefined,
+            readScope: mode === "inspect" && repositoryID ? $("read-scope").value.trim() || undefined : undefined,
           });
-          if (generation === state.generation) $("prompt").value = "";
+          if (generation === state.generation) setComposerText("");
           await bootstrap();
           if (generation !== state.generation) return;
           if (githubLink) $("repo").value = repositoryID;
-          await start(task.id);
+          await start(task.id, undefined, undefined, mentionOptions);
         } finally {
           state.pending = false;
         }
