@@ -1,13 +1,25 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
+import type { AssistantMessage, TranscriptContext } from "@earendil-works/pi-ai";
 import type { Store } from "../infra/db.js";
 import type { GitWorkspace } from "../infra/git.js";
 import type { TestRunner } from "../infra/sandbox.js";
-import type { Receipt, Run, Task, TaskStatus } from "../types.js";
+import type { Receipt, Run, RunUsage, Task, TaskStatus } from "../types.js";
+import type { PiModel } from "../infra/model.js";
 
 export type RunContext = {
   task: Task;
   run: Run;
   answer?: string;
+  modelAvailable?: boolean;
+  runWorkflow?: <T>(name: string, work: (context: {
+    provider?: PiModel;
+    signal: AbortSignal;
+    usage: RunUsage;
+    contextLimit: number;
+    canRequest: (reserve?: { requests: number; tokens: number }) => boolean;
+  }) => Promise<T>, limits?: { requests: number; tokens: number }) => Promise<T>;
+  requestModel?: (context: TranscriptContext, options: { phase: string; timeoutMs: number; maxTokens: number }) => Promise<AssistantMessage>;
+  step?: <T>(name: string, work: () => Promise<T>) => Promise<T>;
   store: Store;
   git: GitWorkspace;
   sandbox: TestRunner;
@@ -21,6 +33,7 @@ export type RunOutcome = {
   status: TaskStatus;
   receipt: Receipt;
   reason?: string;
+  commit?: () => void;
 };
 
 export function awaitingInput(
@@ -40,11 +53,36 @@ export type PreparedDot = {
   handoff?: Receipt;
   promptContext?: Record<string, unknown>;
   systemInstructions?: string;
-  evidenceAvailable?: () => boolean;
+  executionMode?: "conversation" | "task";
+  question?: string;
+  describeTools?: boolean;
+  policy?: DotExecutionPolicy;
   shouldEnd: () => boolean;
   receipt: (answerText: string) => Receipt;
   partialReceipt?: (answerText: string) => Receipt;
   complete: (receipt: Receipt) => RunOutcome | Promise<RunOutcome>;
+};
+
+export type DotExecutionPolicy = {
+  history?: { messages: number; tokens: number };
+  useMemory?: boolean;
+  allowPeerConsultation?: boolean;
+  useLatestQuestion?: boolean;
+  carryPreviousGaps?: boolean;
+  fitInputToBudget?: boolean;
+  request?: (state: { remainingTokens: number; remainingRequests: number; plannedInput: number }) => {
+    instruction?: string;
+    tool?: string;
+    noTools?: boolean;
+    maxTokens?: number;
+    resetAnswer?: boolean;
+  };
+  blockTool?: (name: string) => string | undefined;
+  saveAfterBudget?: (name: string) => boolean;
+  observeTool?: (name: string, result: unknown, isError: boolean) => string | undefined;
+  finishTurn?: (answer: string, remainingRequests: number) => "end" | "continue" | undefined;
+  acceptsText?: (usedSpecializedTool: boolean) => boolean;
+  failure?: (reason: string, answer: string) => RunOutcome | undefined;
 };
 
 export type DotDefinition = {
@@ -56,5 +94,6 @@ export type DotDefinition = {
   };
   assertStartable?: (task: Task) => void;
   immediateReply?: (task: Task, answer?: string) => string | undefined;
-  prepare: (context: RunContext) => PreparedDot;
+  prepare: (context: RunContext) => PreparedDot | RunOutcome | Promise<PreparedDot | RunOutcome>;
+  enrichCompletedReceipt?: (store: Store, task: Task, receipt: Receipt) => Receipt;
 };

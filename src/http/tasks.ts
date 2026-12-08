@@ -1,7 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { Type } from "typebox";
 import type { DotRuntime } from "../agents/runtime.js";
-import { asksForRegisteredProjects } from "../agents/zhuma/project-list.js";
 import type { Store } from "../infra/db.js";
 import { repoPath, repoReadPath, type GitWorkspace } from "../infra/git.js";
 import type { ChatGroup, CustomDot, Repository, Task } from "../types.js";
@@ -77,11 +76,9 @@ export function registerTaskRoutes(
         if (args.customDotID) store.require<CustomDot>("custom_dot", args.customDotID);
         const group = args.groupID ? store.require<ChatGroup>("chat_group", args.groupID) : undefined;
         if (group && !group.memberIDs.includes(args.customDotID ?? dotID)) throw new Error("FORBIDDEN");
-        if (args.mode === "inspect" && !args.repositoryID && !asksForRegisteredProjects(args.prompt))
-          throw new Error("REPOSITORY_REQUIRED");
         const repository = args.mode === "review" || args.mode === "chat" ||
           (args.mode === "resume" && !args.repositoryID) ||
-          (args.mode === "inspect" && !args.repositoryID && asksForRegisteredProjects(args.prompt))
+          (args.mode === "inspect" && !args.repositoryID)
           ? null
           : store.require<Repository>("repository", args.repositoryID ?? "");
         const sha = repository && args.mode !== "resume"
@@ -144,6 +141,8 @@ export function registerTaskRoutes(
           if (!resumeInput.projectName && !repository) throw new Error("INVALID_INPUT");
         }
         if (args.readScope && args.mode !== "inspect") throw new Error("INVALID_INPUT");
+        if (args.mode === "inspect" && !repository && (args.ref || args.readScope))
+          throw new Error("REPOSITORY_REQUIRED");
         const task: Task = {
           id: id(),
           mode: args.mode,
@@ -255,7 +254,15 @@ export function registerTaskRoutes(
       request,
       object({
         answer: Type.Optional(string(16000)),
+        mentions: Type.Optional(Type.Array(string(64), { minItems: 1, maxItems: 30, uniqueItems: true })),
+        autoClaim: Type.Optional(Type.Boolean()),
+        mentionRepositoryID: Type.Optional(string(64)),
         sourceOnly: Type.Optional(string(500)),
+        repositorySelection: Type.Optional(object({
+          repositoryID: string(64),
+          ref: Type.Optional(string(200)),
+          readScope: Type.Optional(string(500)),
+        })),
         resumeQuestionnaire: Type.Optional(object({
           runID: string(64),
           fields: object({ ...resumeFields, projectName: string(160) }),
@@ -263,8 +270,31 @@ export function registerTaskRoutes(
       }),
     );
     const taskID = param(request);
-    const run = await operation(request, taskID, false, (item) => {
+    const run = await operation(request, taskID, false, async (item) => {
       const task = store.task(taskID);
+      if (args.repositorySelection) {
+        if (task.mode !== "inspect" || task.groupID || task.repositoryID || task.baseCommitSha ||
+            !args.answer || args.sourceOnly || args.resumeQuestionnaire ||
+            args.autoClaim || args.mentions || args.mentionRepositoryID)
+          throw new Error("INVALID_INPUT");
+        const selection = args.repositorySelection;
+        const repository = store.require<Repository>("repository", selection.repositoryID);
+        const baseCommitSha = await git.resolveCommit(repository, selection.ref ?? repository.defaultRef);
+        const readScope = selection.readScope ? repoReadPath(selection.readScope, true) : undefined;
+        return runtime.start({ ...task, repositoryID: repository.id, baseCommitSha, readScope }, args.answer, item);
+      }
+      if (args.autoClaim || args.mentions || args.mentionRepositoryID) {
+        const group = task.groupID ? store.require<ChatGroup>("chat_group", task.groupID) : undefined;
+        const owner = task.customDotID ?? task.dotID;
+        if (!group || task.collaboration || !group.memberIDs.includes(owner) || (!args.mentions && !args.autoClaim) ||
+            (args.mentions && (!args.mentions.includes(owner) || args.mentions.some((id) => !group.memberIDs.includes(id)))) ||
+            args.sourceOnly || args.resumeQuestionnaire ||
+            (args.mentionRepositoryID && (owner === "zhuma" || !args.mentions?.includes("zhuma"))))
+          throw new Error("INVALID_INPUT");
+        const repository = args.mentionRepositoryID ? store.require<Repository>("repository", args.mentionRepositoryID) : undefined;
+        return runtime.start(task, args.answer, item, false, undefined, undefined, undefined,
+          { members: args.mentions ?? [], repository, autoClaim: args.autoClaim });
+      }
       if (args.sourceOnly) {
         const scope = repoReadPath(args.sourceOnly, true);
         const parent = task.readScope ?? ".";
@@ -276,7 +306,8 @@ export function registerTaskRoutes(
       const questionnaire = args.resumeQuestionnaire;
       if (!questionnaire) return runtime.start(task, args.answer, item);
       if (task.mode !== "resume" || task.status !== "awaiting_user" ||
-          task.runID !== questionnaire.runID || !task.receipt?.resumeQuestionnaire)
+          task.runID !== questionnaire.runID || task.receipt?.runID !== questionnaire.runID ||
+          !task.receipt.resumeQuestionnaire)
         throw new Error("TASK_NOT_STARTABLE");
       return runtime.start({ ...task, resumeInput: questionnaire.fields }, undefined, item);
     });

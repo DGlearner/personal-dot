@@ -82,7 +82,7 @@ export class Store {
       LEFT JOIN timeline AS latest ON latest.seq = (
         SELECT seq FROM timeline WHERE task = records.id ORDER BY seq DESC LIMIT 1
       )
-      WHERE records.kind = 'task' AND (
+      WHERE records.kind = 'task' AND json_type(records.data, '$.collaboration') IS NULL AND (
         ? = '' OR instr(lower(json_extract(records.data, '$.prompt')), lower(?)) > 0
         OR instr(lower(json_extract(records.data, '$.title')), lower(?)) > 0
         OR EXISTS (

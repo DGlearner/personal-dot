@@ -2,7 +2,9 @@ import type { FastifyInstance } from "fastify";
 import { Type } from "typebox";
 import type { Store } from "../infra/db.js";
 import { availableModels, type PiModel } from "../infra/model.js";
-import type { ChatGroup, CustomDot, DotSettings } from "../types.js";
+import { routeGroupMessage } from "../agents/group-routing.js";
+import { dots } from "../agents/index.js";
+import type { ChatGroup, CustomDot, DotSettings, Task } from "../types.js";
 import { id } from "../utils.js";
 import type { OperationHandler } from "./operation.js";
 import { input, object, param, string } from "./request.js";
@@ -15,6 +17,28 @@ export function registerAssistantRoutes(
   dotModels: ReadonlyMap<string, PiModel> = new Map(),
 ) {
   const models = availableModels(model, dotModels);
+  app.post("/api/groups/:id/route", async (request) => {
+    const { message, taskID } = input(request, object({ message: string(16000), taskID: Type.Optional(string(64)) }));
+    const group = store.require<ChatGroup>("chat_group", param(request));
+    const task = taskID ? store.require<Task>("task", taskID) : undefined;
+    const ownerId = task?.customDotID ?? task?.dotID;
+    if (task && (task.groupID !== group.id || task.collaboration || !ownerId || !group.memberIDs.includes(ownerId)))
+      throw new Error("INVALID_INPUT");
+    const names = { zhuma: "筑码", resume: "简历", review: "面试复盘" };
+    const members = group.memberIDs.map((id) => {
+      const builtin = id === "zhuma" || id === "resume" || id === "review" ? id : undefined;
+      const custom = builtin ? undefined : store.get<CustomDot>("custom_dot", id);
+      return {
+        id, name: store.get<DotSettings>("dot_settings", id)?.name ?? (builtin ? names[builtin] : custom?.name ?? id),
+        role: (builtin ? dots[builtin].capabilities?.description ?? "" : custom?.role ?? "").slice(0, 350),
+      };
+    });
+    return routeGroupMessage(message, members, task && ownerId ? {
+      ownerId, status: task.status, topic: (task.title || task.prompt).slice(0, 350),
+      recent: store.recentUserInputs(task.id).map((input) => input.slice(0, 250)),
+      reply: task.receipt?.conclusion.slice(0, 500),
+    } : undefined, model);
+  });
   app.post("/api/dots/:id/settings", async (request) => {
     const dotID = param(request);
     if (dotID !== "zhuma" && dotID !== "review" && dotID !== "resume") store.require<CustomDot>("custom_dot", dotID);

@@ -75,18 +75,24 @@ test("component lookup omits unrelated history and uses the second request to fi
   const store = new Store(join(directory, "history.sqlite"));
   const fixture = fixtureModel({} as Task);
   let requests = 0;
+  let routingRequests = 0;
   const app = createApp({
     store, git: new GitWorkspace(), model: {
       ...fixture,
       async streamFn(model, context, options) {
-        const request = ++requests;
+        const routing = options?.maxTokens === 32;
+        const request = routing ? ++routingRequests : ++requests;
         const payload = await options?.onPayload?.({}, model);
         let content: AssistantMessage["content"];
-        if (request === 1 || request === 4) {
+        if (routing) {
+          assert.doesNotMatch(JSON.stringify(context.messages), /UNRELATED_TOPIC|它是演示用的常量/);
+          if (request === 5) throw new Error("provider unavailable");
+          content = [{ type: "text", text: request === 2 ? "deep" : "brief" }];
+        } else if (request === 1 || request === 4 || request === 7) {
           assert.doesNotMatch(JSON.stringify(context.messages), /UNRELATED_TOPIC/);
           assert.deepEqual(payload, { tool_choice: { type: "function", function: { name: "find_repo_evidence" } } });
           content = [{ type: "toolCall", id: "find", name: "find_repo_evidence", arguments: { query: "fixture" } }];
-        } else if (request === 2) {
+        } else if (request === 2 || request === 8) {
           assert.deepEqual(payload, { tool_choice: { type: "function", function: { name: "record_evidence" } } });
           const result = context.messages.find(({ role }) => role === "toolResult");
           assert.ok(result?.role === "toolResult");
@@ -101,11 +107,15 @@ test("component lookup omits unrelated history and uses the second request to fi
         } else if (request === 3) {
           assert.match(JSON.stringify(context.messages), /它是演示用的常量/);
           content = [{ type: "text", text: "它在 answer.mjs 中定义。" }];
+        } else if (request === 6) {
+          assert.equal(options?.toolChoice, "none");
+          assert.match(JSON.stringify(context.messages), /现在用普通文本回答/);
+          content = [{ type: "text", text: "fixture 常量用于演示。" }];
         } else {
           assert.deepEqual(payload, { tool_choice: { type: "function", function: { name: "record_evidence" } } });
           content = [];
         }
-        const reason = request <= 2 || request === 4 ? "toolUse" : "stop";
+        const reason = !routing && [1, 2, 4, 7, 8].includes(request) ? "toolUse" : "stop";
         const stream = createAssistantMessageEventStream();
         stream.push({ type: "done", reason, message: {
           role: "assistant", content, timestamp: Date.now(), api: model.api, provider: model.provider, model: model.id,
@@ -149,15 +159,26 @@ test("component lookup omits unrelated history and uses the second request to fi
     assert.equal(first.receipt?.citations[0]?.path, "answer.mjs");
     assert.equal(requests, 2);
     const usage = store.events(task.id, 0).filter((event) => event.type === "model_usage");
-    assert.deepEqual(usage.map(({ data }) => [data.input, data.output, data.cacheRead]), [[500, 40, 20], [500, 40, 20]]);
+    assert.deepEqual(usage.map(({ data }) => [data.input, data.output, data.cacheRead]), [[500, 40, 20], [500, 40, 20], [500, 40, 20]]);
+    assert.equal(usage[0]?.data.phase, "route");
     const followUp = await ask("刚才说的常量在哪里定义？", "lookup-next");
-    assert.equal(followUp.status, "completed");
+    assert.equal(followUp.status, "awaiting_user");
+    assert.match(followUp.receipt?.gaps.join("\n") ?? "", /未找到可引用的仓库证据/);
     assert.equal(requests, 3);
     const incomplete = await ask("fixture用途", "lookup-incomplete");
-    assert.equal(incomplete.status, "awaiting_user");
-    assert.match(incomplete.receipt?.conclusion ?? "", /已读到以下源码/);
+    assert.equal(incomplete.status, "completed");
+    assert.match(incomplete.receipt?.conclusion ?? "", /用于演示/);
     assert.equal(incomplete.receipt?.citations[0]?.path, "answer.mjs");
-    assert.equal(requests, 5);
+    assert.equal(requests, 6);
+    const classified = await ask("为什么这个仓库需要 fixture？", "lookup-classified");
+    assert.equal(classified.status, "completed");
+    assert.equal(classified.receipt?.citations[0]?.path, "answer.mjs");
+    assert.equal(requests, 8);
+    const unavailable = await ask("这里又为什么需要 fixture？", "lookup-unavailable");
+    assert.equal(unavailable.status, "awaiting_user");
+    assert.match(unavailable.receipt?.conclusion ?? "", /暂时无法判断/);
+    assert.equal(requests, 8);
+    assert.equal(routingRequests, 5);
   } finally {
     await app.close();
     store.close();

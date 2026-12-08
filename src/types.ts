@@ -42,6 +42,7 @@ export type Task = {
   };
   customDotID?: string;
   groupID?: string;
+  collaboration?: { rootTaskID: string; requestID: string; from: string; previousAnswer?: string };
   repositoryID: string | null;
   baseCommitSha: string | null;
   allowedPaths: string[];
@@ -76,6 +77,8 @@ export type EvidenceHandoff = {
   sourceRunID: string;
   claims: EvidenceClaim[];
   citations: Citation[];
+  repository?: { id: string; name: string; commitSha: string; readScope: string };
+  gaps?: string[];
 };
 export type Citation = {
   evidenceID: string;
