@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { InterviewReview, Operation, ReviewCandidate, Run, Task } from "../types.js";
 import { json, now } from "../utils.js";
 import { withInterviewReviewFormat } from "../agents/interview-review/format-review.js";
+import { reviewDraftKey } from "../agents/interview-review/memory.js";
 
 export class Store {
   completedReceipt(taskID: string, runID: string, includePartial = false): import("../types.js").Receipt | undefined {
@@ -169,9 +170,12 @@ export class Store {
 
   reviewCandidates(taskID?: string): ReviewCandidate[] {
     const rows = this.db.prepare(`
-      SELECT timeline.data, json_extract(records.data, '$.prompt') AS prompt
+      SELECT timeline.data, json_extract(records.data, '$.prompt') AS prompt,
+        json_extract(titles.data, '$.title') AS custom_title
       FROM timeline
       JOIN records ON records.kind = 'task' AND records.id = timeline.task
+      LEFT JOIN records AS titles ON titles.kind = 'workspace_review_title'
+        AND titles.id = json_extract(timeline.data, '$.runID')
       WHERE json_extract(records.data, '$.dotID') = 'review'
         AND json_extract(timeline.data, '$.type') = 'run_stopped'
         AND json_extract(timeline.data, '$.data.status') = 'completed'
@@ -189,18 +193,39 @@ export class Store {
       const review = event.data.receipt.review;
       // Prefer the question from this run, including when a session has several interviews.
       const question = review.segments?.find(({ kind }) => kind === "question");
-      const title = review.summaryTitle || ((review.breakdown ? question?.analysis : question?.quote) ||
+      const title = (typeof row.custom_title === "string" ? row.custom_title : "") ||
+        review.summaryTitle || ((review.breakdown ? question?.analysis : question?.quote) ||
         (review.breakdown ? question?.quote : undefined) ||
         review.quote || String(row.prompt)).trim().split(/\r?\n/, 1)[0].slice(0, 100);
       return { id: event.runID, taskID: event.taskID, title, review, reviewedAt: event.createdAt };
     });
   }
 
-  recentReviewReplies(taskID: string) {
+  currentReviewDrafts(taskID?: string): ReviewCandidate[] {
+    const savedAtByDraft = new Map<string, string>();
+    const savedIDs = new Set<string>();
+    for (const saved of this.list<import("../types.js").ReviewMemory>("workspace_review")) {
+      savedIDs.add(saved.id);
+      const key = reviewDraftKey(saved);
+      if (saved.reviewedAt > (savedAtByDraft.get(key) ?? ""))
+        savedAtByDraft.set(key, saved.reviewedAt);
+    }
+    const seenDrafts = new Set<string>();
+    return this.reviewCandidates(taskID).filter((candidate) => {
+      const key = reviewDraftKey(candidate);
+      if (seenDrafts.has(key)) return false;
+      seenDrafts.add(key);
+      return !savedIDs.has(candidate.id) &&
+        !this.get("workspace_review_dismissed", candidate.id) &&
+        candidate.reviewedAt >= (savedAtByDraft.get(key) ?? "");
+    });
+  }
+
+  recentReviewReplies(taskID: string, limit = 2) {
     const rows = this.db.prepare(
       "SELECT data FROM timeline WHERE task = ? AND json_extract(data, '$.type') = 'run_stopped' " +
-      "AND json_extract(data, '$.data.status') = 'completed' ORDER BY seq DESC LIMIT 2",
-    ).all(taskID);
+      "AND json_extract(data, '$.data.status') = 'completed' ORDER BY seq DESC LIMIT ?",
+    ).all(taskID, limit);
     return rows.map(({ data }) => {
       const event = JSON.parse(String(data)) as { runID: string; createdAt: string; data: { receipt: import("../types.js").Receipt } };
       return { id: event.runID, reviewedAt: event.createdAt, conclusion: event.data.receipt.conclusion,

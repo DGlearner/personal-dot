@@ -43,6 +43,7 @@ export const toolLabels = {
   search_memory: "查看相关记忆",
   record_resume: "整理简历项目经历",
   record_review: "整理复盘反馈",
+  save_interview_memory: "保存面经",
   ask_user: "整理待确认问题",
   ask_dot: "询问群成员",
 };

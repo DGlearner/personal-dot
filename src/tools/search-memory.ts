@@ -1,6 +1,7 @@
 import type { Store } from "../infra/db.js";
 import type { Memory, ProjectMemory, Repository, ReviewMemory, Task } from "../types.js";
 import { object, string, tool } from "./tool.js";
+import { matchesReviewMemory } from "../agents/interview-review/lookup-memory.js";
 
 const segmentText = ({ quote, analysis, assessment }: NonNullable<ReviewMemory["review"]["segments"]>[number]) =>
   [quote, analysis, assessment?.direction, assessment?.reason, ...(assessment?.gaps ?? [])].join("\n");
@@ -25,11 +26,7 @@ export function searchMemory(store: Store, task: Task) {
 
       if (task.dotID === "review") {
         const reviews = store.list<ReviewMemory>("workspace_review")
-          .filter(({ title, interviewDate, notes, review }) =>
-            matches([title, interviewDate, notes, review.quote, review.feedback, review.practice, review.summaryMarkdown,
-              ...(review.segments?.map(segmentText) ?? []),
-            ].join("\n")),
-          )
+          .filter((entry) => matchesReviewMemory(entry, query))
           .slice(0, 3)
           .map(({ id, title, interviewDate, review }) => {
             const segments = review.segments ?? [];
@@ -67,15 +64,35 @@ export function searchMemory(store: Store, task: Task) {
 import { Type } from "typebox";
 import { groupInterviewSegments } from "../agents/interview-review/breakdown.js";
 
+export function listInterviewMemories(store: Store) {
+  return tool(
+    "list_interview_memories",
+    "列出工作区已收录面经的标题和 memoryID。询问保存过哪些面经或有没有落盘记录时使用。",
+    object({ offset: Type.Optional(Type.Integer({ minimum: 0 })) }),
+    async ({ offset = 0 }) => {
+      const entries = store.list<ReviewMemory>("workspace_review");
+      const end = offset + 20;
+      return {
+        total: entries.length,
+        items: entries.slice(offset, end).map(({ id, title }) => ({ memoryID: id, title })),
+        nextOffset: end < entries.length ? end : undefined,
+      };
+    },
+  );
+}
+
 export function readInterviewMemory(store: Store) {
   return tool(
     "read_interview_memory",
-    "按 ID 读取已收录面经。省略 groupNumber 时列出编号和问题，指定编号时读取该组问答，可用 offset 续读。",
+    "使用 list_interview_memories 或 search_memory 返回的 memoryID 读取一份面经。省略 groupNumber 时列出编号和问题，指定编号时读取该组问答，可用 offset 续读。",
     object({ memoryID: string(64), groupNumber: Type.Optional(Type.Integer({ minimum: 1 })),
       offset: Type.Optional(Type.Integer({ minimum: 0 })) }),
     async ({ memoryID, groupNumber, offset = 0 }) => {
-      const { title, interviewDate, notes, review } = store.require<ReviewMemory>("workspace_review", memoryID);
-      if (review.summaryMarkdown && groupNumber === undefined && !review.segments?.length) {
+      const entry = store.get<ReviewMemory>("workspace_review", memoryID);
+      if (!entry) return { error: "NOT_FOUND", message: "请调用 list_interview_memories 获取实际编号。" };
+      const { title, interviewDate, notes, review } = entry;
+      if (review.summaryMarkdown && groupNumber === undefined &&
+          (!review.segments?.length || review.breakdown?.prefixMarkdown)) {
         const end = offset + 1800;
         return { title, interviewDate, notes, markdown: review.summaryMarkdown.slice(offset, end),
           nextOffset: end < review.summaryMarkdown.length ? end : undefined };

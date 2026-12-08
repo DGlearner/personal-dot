@@ -95,11 +95,14 @@ export type Receipt = {
   citations: Citation[];
   claims?: EvidenceClaim[];
   evidenceSource?: { taskID: string; runID: string };
+  repositorySource?: { repositoryID: string; commitSha: string; readScope?: string };
   gaps: string[];
   diffDigest?: string;
   test?: import("./infra/sandbox.js").SandboxResult;
   review?: InterviewReview;
   savedReviewID?: string;
+  reviewAppendFrom?: string;
+  reviewStartNew?: true;
   resume?: ResumeDraft;
   resumeQuestionnaire?: true | ResumeQuestionnaireSeed;
 };
@@ -138,6 +141,7 @@ export type InterviewSegment = {
   kind: "question" | "answer" | "follow_up" | "feedback" | "other";
   quote: string;
   analysis: string;
+  topic?: string;
   assessment?: InterviewAnswerAssessment;
   start?: number;
   end?: number;
@@ -150,6 +154,7 @@ export type InterviewAnswerAssessment = {
   keyLoss?: boolean;
 };
 export type InterviewReview = {
+  draftID?: string;
   quote: string;
   feedback: string;
   practice: string;
@@ -162,6 +167,7 @@ export type InterviewReview = {
     mode: "model" | "rules" | "partial";
     groups?: InterviewQuestionGroup[];
     revisedFrom?: string;
+    prefixMarkdown?: string;
   };
 };
 export type InterviewQuestionGroup = { number: number; startIndex: number; endIndex: number };

@@ -166,7 +166,8 @@ export function appendInterviewBreakdown(container, review) {
   }
   if (review.breakdown?.sourceText) {
     const source = element("details", undefined, "reply-details");
-    source.append(element("summary", "查看完整原文"), element("p", review.breakdown.sourceText));
+    source.append(element("summary", review.breakdown.prefixMarkdown ? "查看补充部分原文" : "查看完整原文"),
+      element("p", review.breakdown.sourceText));
     container.append(source);
   }
 }

@@ -1,6 +1,7 @@
 import { api } from "../core/api.js";
-import { $, dotIcon, element, perform } from "../core/dom.js";
+import { $, button, dotIcon, element, perform } from "../core/dom.js";
 import { dotModel, getDot, state } from "../core/state.js";
+import { openWorkspaceMemory } from "./memory.js";
 
 let renderedDot;
 let section = "abilities";
@@ -24,11 +25,15 @@ async function renderSavedReviews(dotID) {
   try {
     const { saved } = await api("/api/workspace-memory/review");
     if (!current()) return;
-    for (const { title, savedAt } of [...saved].sort((a, b) => b.savedAt.localeCompare(a.savedAt))) {
+    for (const { id, title, savedAt } of [...saved].sort((a, b) => b.savedAt.localeCompare(a.savedAt))) {
       const row = element("li");
       const time = element("time", savedDate.format(new Date(savedAt)));
       time.dateTime = savedAt;
-      row.append(element("strong", title), time);
+      const entry = button(undefined, () =>
+        openWorkspaceMemory("review", { selectedID: id, filter: "saved", pushHistory: true }),
+      "dot-review-memory-entry");
+      entry.append(element("strong", title), time);
+      row.append(entry);
       list.append(row);
     }
     status.textContent = saved.length ? "" : "还没有已落盘的面经。";
@@ -42,6 +47,7 @@ export function renderDotPanel(force = false) {
   const dot = getDot(state.dot);
   if (!dot) return;
   renderedDot = dot.id;
+  $("task-context").dataset.sessionDot = dot.id;
   const capability = state.dotCapabilities[dot.id];
   $("dot-panel-avatar").replaceChildren(dotIcon(dot.id));
   $("dot-panel-title").textContent = dot.name;
@@ -49,11 +55,7 @@ export function renderDotPanel(force = false) {
   $("dot-panel-role").hidden = !$("dot-panel-role").textContent;
   $("dot-panel-model").textContent = dotModel(dot.id) ?? "演示模式";
   $("dot-panel-skills").replaceChildren(...(capability?.skills?.length
-    ? capability.skills.map(({ id, name }) => {
-        const tag = element("span", name, "dot-skill");
-        tag.title = id;
-        return tag;
-      })
+    ? capability.skills.map(({ id }) => element("span", id, "dot-skill"))
     : [document.createTextNode("未加载 Skill")]));
   const builtIn = capability?.builtIn ?? [];
   $("dot-panel-builtin-label").hidden = !builtIn.length;

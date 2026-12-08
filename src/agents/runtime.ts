@@ -9,26 +9,12 @@ import { askUser } from "../tools/ask-user.js";
 import { searchMemory } from "../tools/search-memory.js";
 import { awaitingInput, type DotDefinition, type PreparedDot } from "./definition.js";
 import { dots } from "./index.js";
-import { reviewEvidence } from "./interview-review/index.js";
-import { isInterviewMaterial } from "./interview-review/index.js";
-import { confirmedReviewDraft, isReviewConfirmation, saveReviewMemory } from "./interview-review/memory.js";
-import {
-  breakDownInterview, groupInterviewSegments,
-  interviewGroupNumber, interviewRevisionNumber, reviseInterviewSegments,
-} from "./interview-review/breakdown.js";
 import { askDot, type Collaboration } from "./collaboration.js";
 import { groupSocialReply, isGroupSelfIntroduction, requestsVerifiedResume } from "./group-routing.js";
 import { compactContext, contextBudget, contextDestination, estimateContext, restoreConversation, type SessionContext } from "./session-context.js";
 
 const runBudget = { requests: 8, tools: 16, tokens: 24_000, timeMs: 90_000 };
 type GroupRunOptions = { members: string[]; repository?: Repository; autoClaim?: boolean };
-function requestsInterviewReview(text: string) {
-  if (/怎么做|如何做|什么是|模板(?:是什么|怎么写)|叫什么|怎么准备|如何准备|怎么查|如何检索/.test(text)) return false;
-  return /(?:生成|整理|重做|重写|总结|分析|拆解|补全|输出|写|做).{0,18}(?:面经|面试.{0,8}(?:复盘|总结)|复盘(?:稿|总结|报告))/.test(text) ||
-    /复盘(?:一下|下)?(?:我(?:的|刚参加的)|刚刚(?:那场|的)|刚才那场)(?:的)?面试/.test(text) ||
-    /复盘(?:一下|下)?(?:这次|这场|这一轮|刚才|上面)(?:的)?面试|(?:帮我|给我|请)\s*复盘(?:一下|下)?[。！!]*$/.test(text);
-}
-
 function summarizeTitle(prompt: string) {
   const lines = prompt.trim().split(/\r?\n/).filter((line) => line.trim());
   const first = lines[0]?.trim().replace(/^#{1,6}\s+/, "") ?? "";
@@ -93,7 +79,7 @@ export class DotRuntime {
     );
   }
 
-  start(task: Task, answer?: string, operation?: Operation, revalidate = false, sourceOnly?: string,
+  start(task: Task, answer?: string, operation?: Operation, revalidate = false, sourceOnly?: string, reviewDraftRunID?: string,
     collaboration?: Collaboration, upstream?: AbortSignal, mentions?: GroupRunOptions): Run {
     if (task.mode === "edit" || revalidate) throw new Error("FORBIDDEN");
     if (task.collaboration && !collaboration) throw new Error("FORBIDDEN");
@@ -158,7 +144,7 @@ export class DotRuntime {
     upstream?.addEventListener("abort", stop, { once: true });
     const done = Promise.resolve()
       .then(() => this.execute(task, run, dot, provider, !!liveModel, controller,
-        answer, revalidate, sourceOnly, collaboration, mentions))
+        answer, revalidate, sourceOnly, reviewDraftRunID, collaboration, mentions))
       .finally(() => {
         upstream?.removeEventListener("abort", stop);
         this.active.delete(task.id);
@@ -186,6 +172,7 @@ export class DotRuntime {
     answer?: string,
     revalidate = false,
     sourceOnly?: string,
+    reviewDraftRunID?: string,
     collaboration?: Collaboration,
     mentions?: GroupRunOptions,
   ) {
@@ -226,13 +213,8 @@ export class DotRuntime {
       }
       this.store.transaction(() => {
         commit?.();
-        if (task.mode === "review" && status === "completed" && !receipt.review && !receipt.savedReviewID) {
-          const draft = confirmedReviewDraft(task.id, [
-            { id: run.id, reviewedAt: now(), conclusion: receipt.conclusion },
-            ...this.store.recentReviewReplies(task.id),
-          ]);
-          if (draft) receipt = { ...receipt, review: { ...draft.review, summaryTitle: draft.title } };
-        }
+        if (status === "completed" && dot.enrichCompletedReceipt)
+          receipt = dot.enrichCompletedReceipt(this.store, task, receipt);
         const savedTask = this.store.task(task.id);
         const title = savedTask.title ?? summarizeTitle(savedTask.prompt);
         this.store.saveTask({ ...savedTask, title, status, receipt,
@@ -262,7 +244,7 @@ export class DotRuntime {
     const runPeer = async (peer: Task) => {
       signal.throwIfAborted();
       this.store.saveTask(peer);
-      this.start(peer, undefined, undefined, false, undefined, scope, signal);
+      this.start(peer, undefined, undefined, false, undefined, undefined, scope, signal);
       await this.active.get(peer.id)!.done;
       return this.store.task(peer.id);
     };
@@ -334,86 +316,6 @@ export class DotRuntime {
           gaps: [],
         });
       }
-      if (task.mode === "review" && task.evidenceHandoff)
-        return finish("completed", reviewEvidence(task, run.id, answer ?? task.prompt));
-      if (task.mode === "review" && answer && isReviewConfirmation(answer)) {
-        const history = this.store.recentReviewReplies(task.id);
-        const last = history[0];
-        const saved = last?.savedReviewID && this.store.get<import("../types.js").ReviewMemory>("workspace_review", last.savedReviewID);
-        if (saved && saved.taskID === task.id)
-          return finish("completed", { runID: run.id, conclusion: "已收录「" + saved.title + "」。",
-            citations: [], gaps: [], savedReviewID: saved.id });
-        const structured = last && this.store.reviewCandidates(task.id).find(({ id, review }) =>
-          id === last.id && review.breakdown?.groups?.length &&
-          !this.store.get("workspace_review_dismissed", id));
-        const draft = structured || confirmedReviewDraft(task.id, history);
-        if (draft)
-          return finish("completed", {
-            runID: run.id, conclusion: "已将「" + draft.title + "」保存到工作区记忆。",
-            citations: [], gaps: [], savedReviewID: draft.id,
-          }, undefined, () => { saveReviewMemory(this.store, draft, draft.title); });
-        if (/保存|收录|落盘/.test(answer) || (last && /回[「“"]确认[」”"][^\n]*(?:写入|落盘|保存|收录)/.test(last.conclusion)))
-          return finish("completed", { runID: run.id,
-            conclusion: "待收录稿件还未确认完整。请先生成一份完整的面经，或在已拆解的卡片上点击「保存到长期记忆」。",
-            citations: [], gaps: [] });
-      }
-      const interviewText = answer ?? task.prompt;
-      const interviewMaterial = task.mode === "review" && isInterviewMaterial(interviewText);
-      const previousBreakdown = task.mode === "review"
-        ? this.store.reviewCandidates(task.id).find(({ review }) => review.breakdown)
-        : undefined;
-      const revisionNumber = task.mode === "review" && answer ? interviewRevisionNumber(answer) : undefined;
-      if (revisionNumber !== undefined) {
-        const respond = (conclusion: string) => finish("completed", { runID: run.id, conclusion, citations: [], gaps: [] });
-        const old = previousBreakdown?.review;
-        const segments = old?.segments ?? [];
-        const groups = old?.breakdown?.groups ?? groupInterviewSegments(segments);
-        const group = groups.find(({ number }) => number === revisionNumber);
-        const original = old?.breakdown?.sourceText;
-        const start = group && segments[group.startIndex]?.start;
-        const end = group && segments[group.endIndex - 1]?.end;
-        if (!old || !original || !group || start === undefined || end === undefined)
-          return respond("当前版本没有 No." + revisionNumber + " 问题组。可以在最近一张拆解卡片上查看组号。");
-        if (!live)
-          return respond("需要配置模型才能按你的要求修改问题组。");
-        transition("executing");
-        const timer = setTimeout(() => controller.abort(new Error("RUN_TIMEOUT")), budget.timeMs);
-        cleanup = () => clearTimeout(timer);
-        const result = await breakDownInterview(
-          original.slice(start, end), provider, signal, usage, contextBudget(provider.model.contextWindow),
-          (request) => event("model_requested", { request }),
-          { instruction: answer!.slice(0, 1200), previousContext: original.slice(Math.max(0, start - 260), start),
-            nextContext: original.slice(end, end + 180) },
-        );
-        const revised = result.review.segments;
-        if (result.review.breakdown.mode !== "model" ||
-            !revised.some(({ kind }) => kind === "question" || kind === "follow_up"))
-          return respond("这次没有得到可核对的修订，上一版仍可查看。");
-        const gaps = revised[0]?.kind === "other"
-          ? ["本组开头包含待核对的片段。"] : [];
-        const review = reviseInterviewSegments(old, group, revised, start, previousBreakdown!.id,
-          old.breakdown?.mode === "partial" ? ["partial"] : gaps);
-        return finish("completed", { runID: run.id, conclusion: review.feedback, citations: [], gaps, review });
-      }
-      const wantsReview = task.mode === "review" && requestsInterviewReview(interviewText);
-      const priorTranscript = previousBreakdown?.review.breakdown?.sourceText;
-      const transcript = interviewMaterial ? interviewText : wantsReview ? priorTranscript : undefined;
-      if (transcript) {
-        transition("executing");
-        const timer = setTimeout(() => controller.abort(new Error("RUN_TIMEOUT")), budget.timeMs);
-        cleanup = () => clearTimeout(timer);
-        const { review, gaps } = await breakDownInterview(
-          transcript, live ? provider : undefined, signal, usage, contextBudget(provider.model.contextWindow),
-          (request) => event("model_requested", { request }),
-        );
-        signal.throwIfAborted();
-        const confirmation = review.breakdown.groups.length ? " 核对后可回复「确认」保存到工作区记忆。" : "";
-        return finish("completed", { runID: run.id, conclusion: review.feedback + confirmation, citations: [], gaps, review });
-      }
-      if (wantsReview) {
-        const question = "请贴上要复盘的面试转写或问答记录，我会按固定模板逐题整理。";
-        return finish("awaiting_user", { runID: run.id, conclusion: question, citations: [], gaps: [question] }, "USER_REQUIRED");
-      }
       if (verifyBeforeResume && groupMembers) {
         const input = `${question}\n${task.prompt}`.normalize("NFKC").toLowerCase();
         const repositories = this.store.list<Repository>("repository");
@@ -453,6 +355,7 @@ export class DotRuntime {
           : sourceOnly ? { ...task, readScope: sourceOnly } : task,
         run,
         answer,
+        selectedDraftRunID: reviewDraftRunID,
         modelAvailable: live,
         runWorkflow: async (name, work, limits = budget) => {
           transition("executing");
@@ -529,7 +432,7 @@ export class DotRuntime {
         ? this.store.require<CustomDot>("custom_dot", task.customDotID)
         : undefined;
       const directConversation = execution.executionMode === undefined
-        ? task.mode === "chat" || (task.mode === "review" && !interviewMaterial && !task.handoffFrom)
+        ? task.mode === "chat"
         : execution.executionMode === "conversation";
       const historyPolicy = policy?.history;
       const history = task.mode === "edit" || sourceOnly || historyPolicy?.messages === 0 ? [] : restoreConversation(
@@ -694,11 +597,6 @@ export class DotRuntime {
       });
       signal.throwIfAborted();
       transition("executing");
-      const requestedGroup = answer ? interviewGroupNumber(answer) : undefined;
-      const latestReview = previousBreakdown?.review;
-      const latestSegments = latestReview?.segments ?? [];
-      const latestGroups = latestReview?.breakdown?.groups ?? groupInterviewSegments(latestSegments);
-      const selectedGroup = latestGroups.find(({ number }) => number === requestedGroup);
       const promptData = {
         ...execution.promptContext,
         ...(!mentions?.autoClaim && mentionedReplies.length ? { otherMentionedDotReplies: mentionedReplies } : {}),
@@ -709,14 +607,6 @@ export class DotRuntime {
         })) } : {}),
         ...(task.collaboration ? { peerQuestionFrom: task.collaboration.from, previousPeerAnswer: task.collaboration.previousAnswer } : {}),
         ...(customDot ? { assistant: { name: customDot.name } } : {}),
-        ...(selectedGroup ? { currentInterviewGroup: {
-          number: selectedGroup.number,
-          segments: latestSegments.slice(selectedGroup.startIndex, selectedGroup.endIndex)
-            .filter(({ kind }) => kind !== "other")
-            .slice(0, 10)
-            .map(({ kind, analysis, quote }) => ({ kind, text: (analysis || quote).slice(0, 180) })),
-        } } : {}),
-
         question: execution.question ??
           ((policy?.useLatestQuestion || directConversation || (task.mode !== "edit" && task.status === "completed"))
             ? question : task.prompt),

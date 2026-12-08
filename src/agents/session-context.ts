@@ -19,7 +19,10 @@ export function contextDestination(provider?: PiModel) {
 }
 
 export function estimateContext(messages: AgentMessage[]) {
-  return messages.reduce((tokens, message) => tokens + estimateMessageTokens(message), 0);
+  return messages
+    .filter((message) => message.role === "system" || message.role === "user" ||
+      message.role === "assistant" || message.role === "toolResult")
+    .reduce((tokens, message) => tokens + estimateMessageTokens(message), 0);
 }
 
 export function contextBudget(contextWindow: number) {

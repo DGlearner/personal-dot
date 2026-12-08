@@ -87,16 +87,31 @@ export function registerWorkspaceMemoryRoutes(
 
   app.get("/api/workspace-memory/review", async () => {
     const saved = store.list<ReviewMemory>("workspace_review");
-    const excluded = new Set([
-      ...saved.map(({ id }) => id),
-      ...store.list<{ id: string }>("workspace_review_dismissed").map(({ id }) => id),
-    ]);
     const formatEntry = <T extends { review: ReviewMemory["review"] }>(entry: T): T =>
       ({ ...entry, review: withInterviewReviewFormat(entry.review) });
     return {
       saved: saved.map(formatEntry),
-      candidates: store.reviewCandidates().filter(({ id }) => !excluded.has(id)).map(formatEntry),
+      candidates: store.currentReviewDrafts().map(formatEntry),
     };
+  });
+
+  app.post("/api/workspace-memory/review/:id/title", async (request) => {
+    const { taskID, title } = input(request, object({ taskID: string(64), title: string(160) }));
+    const runID = param(request);
+    return operation(request, "workspace_review/" + runID, false, () => {
+      const updated = { id: runID, title: title.trim() };
+      const saved = store.get<ReviewMemory>("workspace_review", runID);
+      if (saved) {
+        if (saved.taskID !== taskID) throw new Error("NOT_FOUND");
+        store.put<ReviewMemory>("workspace_review", { ...saved, title: updated.title });
+      } else {
+        if (store.get("workspace_review_dismissed", runID) ||
+            !store.reviewCandidates(taskID).some(({ id }) => id === runID))
+          throw new Error("NOT_FOUND");
+        store.put("workspace_review_title", updated);
+      }
+      return updated;
+    });
   });
 
   app.post("/api/workspace-memory/review/:id/dismiss", async (request) => {

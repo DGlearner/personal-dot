@@ -1,13 +1,17 @@
 import { Agent } from "@earendil-works/pi-agent-core";
 import { normalizeContext } from "@earendil-works/pi-ai";
+import { loadSkillsFromDir } from "@earendil-works/pi-coding-agent";
 import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { tool } from "../../tools/tool.js";
 import { directConversationOptions, recordModelUsage, type PiModel } from "../../infra/model.js";
 import type { InterviewQuestionGroup, InterviewReview, InterviewSegment, InterviewUnitType, RunUsage } from "../../types.js";
 import { buildTextDraft } from "./text-structure.js";
-import { formatInterviewReview } from "./format-review.js";
+import { formatInterviewReview, withInterviewReviewFormat } from "./format-review.js";
+import { lastReviewGroupNumber } from "./memory.js";
 
 export const breakdownMinLength = 800;
 const toolName = "record_interview_segments";
@@ -28,22 +32,35 @@ const parameters = Type.Object({
     startQuote: Type.String({ minLength: 1, maxLength: 72, pattern: "\\S" }),
     endQuote: Type.String({ minLength: 1, maxLength: 72, pattern: "\\S" }),
     analysis: Type.String({ minLength: 1, maxLength: 160, pattern: "\\S" }),
+    topic: Type.Optional(Type.String({ minLength: 1, maxLength: 36, pattern: "\\S" })),
   }, { additionalProperties: false }), { minItems: 1, maxItems: 28 }),
 }, { additionalProperties: false });
 
-export const transcriptSkill = { id: "interview-transcript-split", name: "面试转写拆分" };
-const skillPath = "skills/" + transcriptSkill.id + "/SKILL.md";
-const sourceSkill = new URL("./" + skillPath, import.meta.url);
-const checkoutSkill = new URL("../../../../src/agents/interview-review/" + skillPath, import.meta.url);
-const skill = existsSync(sourceSkill) ? sourceSkill : checkoutSkill;
-export const interviewReviewTemplate = readFileSync(new URL("assets/review-template.md", skill), "utf8").trim();
+const sourceSkills = new URL("./skills/", import.meta.url);
+const checkoutSkills = new URL("../../../../src/agents/interview-review/skills/", import.meta.url);
+const { skills, diagnostics } = loadSkillsFromDir({
+  dir: fileURLToPath(existsSync(sourceSkills) ? sourceSkills : checkoutSkills),
+  source: "interview-review",
+});
+const skill = skills.find(({ name }) => name === "interview-transcript-split");
+if (!skill) {
+  const details = diagnostics.map(({ message }) => message).join(" ");
+  throw new Error("Pi SDK could not discover interview-transcript-split." + (details ? " " + details : ""));
+}
+export const transcriptSkill = { id: skill.name, name: "面试转写拆分" };
+export const interviewReviewTemplate = readFileSync(join(skill.baseDir, "assets/review-template.md"), "utf8").trim();
 const instructions = [
-  readFileSync(skill, "utf8").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").trim(),
-  readFileSync(new URL("references/transcript-processing.md", skill), "utf8").trim(),
-  "当前步骤只提取并配对问答。调用 record_interview_segments 时填入类型、原文锚点和摘要。",
+  readFileSync(skill.filePath, "utf8").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").trim(),
+  readFileSync(join(skill.baseDir, "references/transcript-processing.md"), "utf8").trim(),
+  "当前步骤只提取并配对问答。question 和 follow_up 的 analysis 只写面试官的具体问题，写成直接问句。候选人的回答另建 answer，使用各自的原文锚点。为每个 question 填写 topic，用简短名词短语概括问题组的主题（如「论文进展」「实习时间安排」），不得复述问题或写入回答。",
 ].join("\n\n");
 
 const assessmentTool = "record_missing_assessments";
+type ReviewProgress =
+  | { phase: "extract"; start: number; end: number; retry: boolean }
+  | { phase: "assess"; batch: number; total: number };
+type ReportProgress = (request: number, progress: ReviewProgress) => void;
+type CanRequest = (reserve?: { requests: number; tokens: number }) => boolean;
 const assessmentParameters = Type.Object({
   assessments: Type.Array(Type.Object({
     answerIndex: Type.Integer({ minimum: 0 }),
@@ -53,16 +70,16 @@ const assessmentParameters = Type.Object({
 
 async function fillMissingAssessments(
   segments: InterviewSegment[], provider: PiModel, signal: AbortSignal,
-  usage: RunUsage, contextLimit: number, report: (request: number) => void,
+  usage: RunUsage, contextLimit: number, report: ReportProgress, canRequest: CanRequest, previousQuestion?: InterviewSegment,
 ) {
-  let question: InterviewSegment | undefined;
+  let question = previousQuestion;
   const missing = segments.flatMap((segment, answerIndex) => {
     if (segment.kind === "question" || segment.kind === "follow_up") question = segment;
     if (segment.kind !== "answer" || !segment.analysis || segment.assessment || !question) return [];
     return [{ answerIndex, question: question.analysis || question.quote.slice(0, 180), answer: segment.analysis }];
   });
   const batchSize = Math.min(3, Math.max(1, Math.floor(contextLimit / 850)));
-  for (let offset = 0; offset < missing.length && usage.requests < 16 && usage.totalTokens < 24_000; offset += batchSize) {
+  for (let offset = 0; offset < missing.length && canRequest(); offset += batchSize) {
     signal.throwIfAborted();
     const batch = missing.slice(offset, offset + batchSize);
     const allowed = new Set(batch.map(({ answerIndex }) => answerIndex));
@@ -72,7 +89,7 @@ async function fillMissingAssessments(
         tools: [{ name: assessmentTool, description: "按回答编号填写方向、正确性、理由和待补知识点", parameters: assessmentParameters }],
         messages: [{ role: "user", timestamp: Date.now(), content: JSON.stringify(batch) }],
       });
-      report(++usage.requests);
+      report(++usage.requests, { phase: "assess", batch: offset / batchSize + 1, total: Math.ceil(missing.length / batchSize) });
       const { onPayload } = directConversationOptions(provider.model);
       const stream = await provider.streamFn(provider.model, context, {
         maxTokens: 2048, signal,
@@ -97,13 +114,13 @@ async function fillMissingAssessments(
   }
 }
 
-export function groupInterviewSegments(segments: InterviewSegment[]): InterviewQuestionGroup[] {
+export function groupInterviewSegments(segments: InterviewSegment[], offset = 0): InterviewQuestionGroup[] {
   const groups: InterviewQuestionGroup[] = [];
   for (const [index, segment] of segments.entries()) {
     const previous = groups.at(-1);
     if (segment.kind !== "question" && (segment.kind !== "follow_up" || previous)) continue;
     if (previous) previous.endIndex = index;
-    groups.push({ number: groups.length + 1, startIndex: index, endIndex: segments.length });
+    groups.push({ number: offset + groups.length + 1, startIndex: index, endIndex: segments.length });
   }
   return groups;
 }
@@ -135,13 +152,40 @@ export function reviseInterviewSegments(
     end: offset + segment.end!,
   }));
   const segments = [...previous.slice(0, group.startIndex), ...adjusted, ...previous.slice(group.endIndex)];
-  const groups = groupInterviewSegments(segments);
-  return {
-    ...original, segments, summaryMarkdown: formatInterviewReview(segments, groups),
+  const groups = groupInterviewSegments(segments, (original.breakdown?.groups?.[0]?.number ?? 1) - 1);
+  return withInterviewReviewFormat({
+    ...original, segments,
     feedback: "已修改 No." + group.number + " 问题组，共 " + groups.length + " 组。" +
       (notes.length ? " 其他区域沿用上一版，请核对待确认内容。" : ""),
     breakdown: { ...original.breakdown!, groups, revisedFrom: runID },
-  };
+  });
+}
+
+export function appendInterviewReview(original: InterviewReview, addition: InterviewReview, runID: string) {
+  const priorSegments = original.segments ?? [];
+  const priorSource = original.breakdown?.sourceText;
+  const addedSource = addition.breakdown?.sourceText ?? "";
+  const prefixMarkdown = original.breakdown?.prefixMarkdown ??
+    (priorSource ? undefined : original.summaryMarkdown);
+  const joinedPrefix = priorSource ? priorSource + "\n\n" : "";
+  const offset = prefixMarkdown ? lastReviewGroupNumber(prefixMarkdown) : 0;
+  const addedSegments = (addition.segments ?? []).map((segment) => ({
+    ...segment,
+    start: segment.start === undefined ? undefined : segment.start + joinedPrefix.length,
+    end: segment.end === undefined ? undefined : segment.end + joinedPrefix.length,
+  }));
+  const segments = [...(priorSource ? priorSegments : []), ...addedSegments];
+  const groups = groupInterviewSegments(segments, offset);
+  const last = groups.at(-1)?.number ?? offset;
+  const mode = original.breakdown && original.breakdown.mode !== "model"
+    ? "partial" : addition.breakdown!.mode;
+  return withInterviewReviewFormat({
+    ...original,
+    segments,
+    feedback: "已补充面经。合并后的复盘共 " + last + " 个问题组。" +
+      (mode === "model" ? "" : " 有内容待核对。"),
+    breakdown: { sourceText: joinedPrefix + addedSource, mode, groups, revisedFrom: runID, prefixMarkdown },
+  });
 }
 
 function makeChunks(source: string, limit: number) {
@@ -167,10 +211,11 @@ function rulePreview(text: string, offset: number): InterviewSegment[] {
   };
   return buildTextDraft(text).units.map((unit) => {
     const kind = unit.needsConfirmation ? "other" : kinds[unit.type] ?? "other";
+    const labeledText = unit.text.match(/^(?:面试官|面试者|候选人|我)\s*[:：]\s*(.+)$/)?.[1];
     return {
       kind,
       quote: text.slice(unit.rawStart, unit.rawEnd),
-      analysis: "",
+      analysis: kind !== "other" && labeledText ? labeledText.slice(0, 160) : "",
       start: offset + unit.rawStart, end: offset + unit.rawEnd,
     };
   });
@@ -178,8 +223,11 @@ function rulePreview(text: string, offset: number): InterviewSegment[] {
 
 export async function breakDownInterview(
   sourceText: string, provider: PiModel | undefined, signal: AbortSignal,
-  usage: RunUsage, contextLimit: number, report: (request: number) => void,
-  revision?: { instruction: string; previousContext: string; nextContext: string },
+  usage: RunUsage, contextLimit: number, report: ReportProgress,
+  revision?: { instruction: string; previousContext: string; nextContext: string;
+    continuation?: boolean; previousQuestion?: InterviewSegment },
+  canRequest: CanRequest = (reserve) => usage.requests + (reserve?.requests ?? 0) < 16 &&
+    usage.totalTokens + (reserve?.tokens ?? 0) < 24_000,
 ) {
   const maxChunk = Math.min(1500, Math.max(180, Math.floor((contextLimit - 550) / 1.6) - 280));
   const chunks = makeChunks(sourceText, maxChunk).map((chunk) => ({ ...chunk, retry: false }));
@@ -189,9 +237,10 @@ export async function breakDownInterview(
     signal.throwIfAborted();
     const text = sourceText.slice(start, end);
     if (!text.trim()) continue;
-    if (provider && usage.requests < 16 && usage.totalTokens < 24_000) {
+    if (provider && canRequest()) {
       let failure = "模型未返回可用的结构化结果";
-      const previousQuestion = segments.findLast(({ kind }) => kind === "question" || kind === "follow_up");
+      const previousQuestion = segments.findLast(({ kind }) => kind === "question" || kind === "follow_up") ??
+        revision?.previousQuestion;
       try {
         let extracted: InterviewSegment[] | undefined;
         let invalidQuotes = 0;
@@ -217,6 +266,7 @@ export async function breakDownInterview(
                 kind: unit.kind,
                 quote: text.slice(first, cursor),
                 analysis: unit.analysis,
+                topic: unit.kind === "question" ? unit.topic : undefined,
                 start: start + first,
                 end: start + cursor,
               });
@@ -228,7 +278,9 @@ export async function breakDownInterview(
         const agent = new Agent({
           initialState: {
             model: provider.model,
-            systemPrompt: instructions + (revision
+            systemPrompt: instructions + (revision?.continuation
+              ? "\n这是同一场面试的续段。开头若是上一问的回答或追问，保留 answer 或 follow_up 类型。只引用本段原文。"
+              : revision
               ? "\n这次是指定问题组的修订。遵循 revisionInstruction，重新识别本段的主问题、追问和回答。仍需核对原文。"
               : ""),
             tools: [record],
@@ -241,7 +293,7 @@ export async function breakDownInterview(
           finishTurn: () => ({ action: "end" }),
           streamFn: (model, context, options) => {
             signal.throwIfAborted();
-            report(++usage.requests);
+            report(++usage.requests, { phase: "extract", start: start + 1, end, retry });
             return provider.streamFn(model, context, {
               ...options,
               maxTokens: 2048,
@@ -298,7 +350,7 @@ export async function breakDownInterview(
       } catch {
         signal.throwIfAborted();
       }
-      if (!retry && text.length >= 650 && usage.requests < 14 && usage.totalTokens < 20_000) {
+      if (!retry && text.length >= 650 && canRequest({ requests: 2, tokens: 4000 })) {
         const smaller = makeChunks(text, Math.ceil(text.length / 2));
         chunks.splice(index + 1, 0, ...smaller.map((chunk) => ({
           start: start + chunk.start, end: start + chunk.end, retry: true,
@@ -311,7 +363,7 @@ export async function breakDownInterview(
     }
     segments.push(...rulePreview(text, start));
   }
-  if (provider) await fillMissingAssessments(segments, provider, signal, usage, contextLimit, report);
+  if (provider) await fillMissingAssessments(segments, provider, signal, usage, contextLimit, report, canRequest, revision?.previousQuestion);
   if (segments.some(({ kind, analysis, assessment }) => kind === "answer" && analysis && !assessment))
     gaps.push("部分回答已有摘要，正确性点评需补充。");
   const mode = !provider ? "rules" : gaps.length ? "partial" : "model";

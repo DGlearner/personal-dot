@@ -17,10 +17,39 @@ function groupOrdinal(number: number): string {
   return String(number);
 }
 
+function questionText(segment: InterviewSegment) {
+  const text = segment.analysis || "问题摘要待补充";
+  return text.split(/[，,。；;]\s*(?:候选人|应聘者)(?:回答|答道|表示|解释|说明|介绍|称|澄清)/, 1)[0]!.trim();
+}
+
+function groupTitle(turns: InterviewSegment[]) {
+  const questions = turns.filter(({ kind }) => kind === "question" || kind === "follow_up");
+  const first = questions[0];
+  const topic = first?.topic?.trim();
+  if (topic && topic.length <= 24 && !/[？?。！!；;\n]/.test(topic) &&
+      !questions.some((question) => questionText(question).replace(/[？?。]+$/, "") === topic))
+    return topic;
+
+  // Legacy results have no topic. Use a recognizable heading when the source supports one.
+  const text = first ? questionText(first) : "";
+  const knownTopics: [RegExp, string][] = [
+    [/自我介绍/, "自我介绍"],
+    [/毕业答辩|答辩时间/, "毕业答辩时间"],
+    [/论文.*(?:开题|研究方向)|开题方向/, "论文研究方向"],
+    [/论文.*(?:进展|进度)/, "论文进展"],
+    [/实习.*(?:时间|周期|安排)|(?:多久|何时).*实习/, "实习时间安排"],
+    [/页面刷新|刷新.*恢复|断点恢复/, "页面刷新与任务恢复"],
+  ];
+  const known = knownTopics.find(([pattern]) => pattern.test(text))?.[1];
+  if (known) return known;
+  const describedTopic = text.match(/^面试官(?:询问|问及|追问|确认)([^，。？！；]{2,20})[。？]?$/)?.[1]?.trim();
+  return describedTopic || "面试问答";
+}
+
 export function formatInterviewReview(segments: InterviewSegment[], groups: InterviewQuestionGroup[]) {
   return groups.map(({ number, startIndex, endIndex }) => {
     const turns = segments.slice(startIndex, endIndex);
-    const title = inline(turns[0]?.analysis || "问题摘要待补充");
+    const title = inline(groupTitle(turns));
     const keyLoss = turns.some(({ assessment }) => assessment?.keyLoss);
     const lines = ["### " + groupOrdinal(number) + "、" + title + (keyLoss ? "（关键失分点）" : "")];
     let question: InterviewSegment | undefined;
@@ -37,7 +66,7 @@ export function formatInterviewReview(segments: InterviewSegment[], groups: Inte
         advice.push(...assessment.gaps);
       }
       if (lines.length > 1) lines.push("");
-      lines.push("**Q" + label + "：" + inline(question.analysis || "问题摘要待补充") + "**",
+      lines.push("**Q" + label + "：" + inline(questionText(question)) + "**",
         "- 历史回答：" + (summary.map(inline).join(" ") || (answers.length ? "回答摘要待补充。" : "未识别到对应回答。")));
       const distinctAdvice = [...new Set(advice.map(inline).filter(Boolean))];
       if (distinctAdvice.length) lines.push("- 复盘建议：" + distinctAdvice.join(" "));
@@ -59,7 +88,8 @@ export function formatInterviewReview(segments: InterviewSegment[], groups: Inte
 export function withInterviewReviewFormat(review: InterviewReview): InterviewReview {
   const groups = review.breakdown?.groups;
   if (groups?.length && review.segments?.length)
-    return { ...review, summaryMarkdown: formatInterviewReview(review.segments, groups) };
+    return { ...review, summaryMarkdown: [review.breakdown?.prefixMarkdown,
+      formatInterviewReview(review.segments, groups)].filter(Boolean).join("\n\n") };
   if (!review.summaryMarkdown) return review;
   const summaryMarkdown = review.summaryMarkdown
     .replace(/^### +(\d+)[、.．] */gm, (_, ordinal: string) => "### " + groupOrdinal(Number(ordinal)) + "、")

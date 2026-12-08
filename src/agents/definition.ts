@@ -10,6 +10,7 @@ export type RunContext = {
   task: Task;
   run: Run;
   answer?: string;
+  selectedDraftRunID?: string;
   modelAvailable?: boolean;
   runWorkflow?: <T>(name: string, work: (context: {
     provider?: PiModel;
@@ -52,6 +53,7 @@ export type PreparedDot = {
   tools: AgentTool<any>[];
   handoff?: Receipt;
   promptContext?: Record<string, unknown>;
+  repositorySource?: Receipt["repositorySource"];
   systemInstructions?: string;
   executionMode?: "conversation" | "task";
   question?: string;

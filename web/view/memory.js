@@ -11,7 +11,7 @@ const workspaceKinds = {
   project: "项目简介",
   missing: "待填写",
   saved: "已收录面经",
-  candidate: "待收录复盘",
+  candidate: "整理中的面经",
   resume: "简历草稿",
 };
 
@@ -106,7 +106,28 @@ function renderReviewContent(panel, review) {
   } else appendInterviewBreakdown(panel, review);
 }
 
-function renderReviewDetail(panel, entry, onSaved, onDismissed) {
+function editReviewTitle(entry, onRenamed) {
+  const field = element("input");
+  field.value = entry.title;
+  field.maxLength = 160;
+  field.required = true;
+  const label = element("label", "面经标题");
+  label.append(field);
+  showDialog("修改标题", label, async () => {
+    const title = field.value.trim();
+    if (!title) {
+      field.focus();
+      throw new Error("请输入面经标题。");
+    }
+    const saved = await api("/api/workspace-memory/review/" + entry.id + "/title", {
+      taskID: entry.taskID, title,
+    });
+    onRenamed(saved.title);
+  }, "保存");
+  field.select();
+}
+
+function renderReviewDetail(panel, entry, { onSaved, onDismissed, onRenamed }) {
   const metadata = [
     entry.interviewDate && "面试日期 " + entry.interviewDate,
     "整理于 " + memoryDate(entry.reviewedAt),
@@ -126,7 +147,14 @@ function renderReviewDetail(panel, entry, onSaved, onDismissed) {
     }, "memory-button memory-primary"));
   }
   if (entry.kind === "candidate") {
-    actions.append(button("收录面经", () => openInterviewSave(entry, onSaved), "memory-button memory-primary"));
+    actions.append(button("完成并收录", () => openInterviewSave(entry, onSaved), "memory-button memory-primary"));
+  }
+  actions.append(button("修改标题", () => editReviewTitle(entry, onRenamed), "memory-button"));
+  if (entry.kind === "candidate") {
+    actions.append(button("继续补充", async () => {
+      await api("/api/tasks/" + entry.taskID + "/runs", { answer: "补充面经", reviewDraftRunID: entry.id });
+      await openTask(entry.taskID);
+    }, "memory-button"));
   }
   actions.append(button("查看原会话", () => openTask(entry.taskID), "memory-button"));
   if (entry.kind === "candidate") {
@@ -139,15 +167,15 @@ function renderReviewDetail(panel, entry, onSaved, onDismissed) {
         dismiss.disabled = false;
       }
     }, "memory-button memory-dismiss");
-    dismiss.title = "从待收录列表中剔除";
-    dismiss.setAttribute("aria-label", "剔除待收录复盘「" + entry.title + "」");
+    dismiss.title = "从整理中的面经列表中剔除";
+    dismiss.setAttribute("aria-label", "剔除面经草稿「" + entry.title + "」");
     actions.append(dismiss);
   }
   panel.append(actions, content);
   if (!content.childElementCount) content.append(element("p", "这条记录没有可显示的面经正文。", "workspace-meta"));
 }
 
-export async function openWorkspaceMemory(dotID = state.dot, { selectedID, filter = "all", query = "" } = {}) {
+export async function openWorkspaceMemory(dotID = state.dot, { selectedID, filter = "all", query = "", pushHistory = false } = {}) {
   if (!["zhuma", "review", "resume"].includes(dotID)) dotID = $("workspace-select").value;
   const request = ++workspaceRequest;
   const generation = state.generation;
@@ -157,8 +185,9 @@ export async function openWorkspaceMemory(dotID = state.dot, { selectedID, filte
   const search = $("workspace-search");
   const register = $("workspace-register");
   const workspaceHash = "#memory/" + dotID;
-  const rememberWorkspace = () => {
-    history.replaceState({ workspaceMemory: { selectedID, filter, query: search.value } }, "", "/" + workspaceHash);
+  const rememberWorkspace = (push = false) => {
+    const method = push ? "pushState" : "replaceState";
+    history[method]({ workspaceMemory: { selectedID, filter, query: search.value } }, "", "/" + workspaceHash);
   };
   setPage("memory");
   $("workspace-select").value = dotID;
@@ -167,7 +196,7 @@ export async function openWorkspaceMemory(dotID = state.dot, { selectedID, filte
   register.hidden = dotID !== "zhuma";
   register.onclick = () => registerRepository(() => openWorkspaceMemory("zhuma"));
   search.value = query;
-  rememberWorkspace();
+  rememberWorkspace(pushHistory);
   search.disabled = true;
   search.oninput = null;
   filters.replaceChildren();
@@ -212,8 +241,20 @@ export async function openWorkspaceMemory(dotID = state.dot, { selectedID, filte
         list.querySelector('[aria-pressed="true"]')?.focus();
       }, "memory-entry");
       row.setAttribute("aria-pressed", String(entry === selected));
-      row.append(memoryBadge(entry.kind), element("strong", entry.title));
-      if (entry.preview) row.append(element("span", entry.preview, "memory-preview"));
+      if (entry.kind !== "saved") row.append(memoryBadge(entry.kind));
+      row.append(element("strong", entry.title));
+      if (entry.kind === "saved") {
+        const saved = element("time", "收录时间 " + memoryDate(entry.savedAt), "workspace-meta");
+        saved.dateTime = entry.savedAt;
+        row.append(saved);
+        if (entry.interviewDate) {
+          const interview = element("time", "面试日期 " + entry.interviewDate, "workspace-meta");
+          interview.dateTime = entry.interviewDate;
+          row.append(interview);
+        }
+      } else if (entry.preview) {
+        row.append(element("span", entry.preview, "memory-preview"));
+      }
       return row;
     });
     list.replaceChildren(...rows);
@@ -228,7 +269,8 @@ export async function openWorkspaceMemory(dotID = state.dot, { selectedID, filte
       return;
     }
     const panel = element("article", undefined, "memory-detail-card");
-    panel.append(memoryBadge(selected.kind), element("h2", selected.title));
+    const heading = element("h2", selected.title);
+    panel.append(memoryBadge(selected.kind), heading);
     if (dotID === "zhuma") {
       renderProjectDetail(panel, selected, drafts, (saved) => {
         if (!current()) return;
@@ -249,16 +291,26 @@ export async function openWorkspaceMemory(dotID = state.dot, { selectedID, filte
         button("查看生成会话", () => openTask(selected.taskID), "memory-button"),
       );
     } else {
-      renderReviewDetail(panel, selected, () => {
-        if (current()) return openWorkspaceMemory("review", { selectedID: selected.id });
-      }, () => {
-        if (!current()) return;
-        const moveFocus = panel.contains(document.activeElement);
-        entries.splice(entries.indexOf(selected), 1);
-        renderFilters();
-        renderList();
-        if (moveFocus) (list.querySelector('[aria-pressed="true"]') ?? search).focus();
-        $("workspace-feedback").textContent = "已剔除「" + selected.title + "」。";
+      renderReviewDetail(panel, selected, {
+        onSaved() {
+          if (current()) return openWorkspaceMemory("review", { selectedID: selected.id });
+        },
+        onDismissed() {
+          if (!current()) return;
+          const moveFocus = panel.contains(document.activeElement);
+          entries.splice(entries.indexOf(selected), 1);
+          renderFilters();
+          renderList();
+          if (moveFocus) (list.querySelector('[aria-pressed="true"]') ?? search).focus();
+          $("workspace-feedback").textContent = "已剔除「" + selected.title + "」。";
+        },
+        onRenamed(title) {
+          if (!current()) return;
+          selected.title = title;
+          heading.textContent = title;
+          renderList();
+          $("workspace-feedback").textContent = "标题已修改为「" + title + "」。";
+        },
       });
     }
     detail.append(panel);

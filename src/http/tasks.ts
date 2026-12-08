@@ -257,6 +257,7 @@ export function registerTaskRoutes(
         mentions: Type.Optional(Type.Array(string(64), { minItems: 1, maxItems: 30, uniqueItems: true })),
         autoClaim: Type.Optional(Type.Boolean()),
         mentionRepositoryID: Type.Optional(string(64)),
+        reviewDraftRunID: Type.Optional(string(64)),
         sourceOnly: Type.Optional(string(500)),
         repositorySelection: Type.Optional(object({
           repositoryID: string(64),
@@ -274,7 +275,7 @@ export function registerTaskRoutes(
       const task = store.task(taskID);
       if (args.repositorySelection) {
         if (task.mode !== "inspect" || task.groupID || task.repositoryID || task.baseCommitSha ||
-            !args.answer || args.sourceOnly || args.resumeQuestionnaire ||
+            !args.answer || args.sourceOnly || args.reviewDraftRunID || args.resumeQuestionnaire ||
             args.autoClaim || args.mentions || args.mentionRepositoryID)
           throw new Error("INVALID_INPUT");
         const selection = args.repositorySelection;
@@ -288,12 +289,19 @@ export function registerTaskRoutes(
         const owner = task.customDotID ?? task.dotID;
         if (!group || task.collaboration || !group.memberIDs.includes(owner) || (!args.mentions && !args.autoClaim) ||
             (args.mentions && (!args.mentions.includes(owner) || args.mentions.some((id) => !group.memberIDs.includes(id)))) ||
-            args.sourceOnly || args.resumeQuestionnaire ||
+            args.sourceOnly || args.reviewDraftRunID || args.resumeQuestionnaire ||
             (args.mentionRepositoryID && (owner === "zhuma" || !args.mentions?.includes("zhuma"))))
           throw new Error("INVALID_INPUT");
         const repository = args.mentionRepositoryID ? store.require<Repository>("repository", args.mentionRepositoryID) : undefined;
-        return runtime.start(task, args.answer, item, false, undefined, undefined, undefined,
+        return runtime.start(task, args.answer, item, false, undefined, undefined, undefined, undefined,
           { members: args.mentions ?? [], repository, autoClaim: args.autoClaim });
+      }
+      if (args.reviewDraftRunID) {
+        if (task.mode !== "review" || args.answer !== "补充面经" || args.sourceOnly || args.resumeQuestionnaire)
+          throw new Error("INVALID_INPUT");
+        if (!store.currentReviewDrafts(taskID).some(({ id }) => id === args.reviewDraftRunID))
+          throw new Error("NOT_FOUND");
+        return runtime.start(task, args.answer, item, false, undefined, args.reviewDraftRunID);
       }
       if (args.sourceOnly) {
         const scope = repoReadPath(args.sourceOnly, true);
