@@ -2,6 +2,7 @@ import { api } from "./core/api.js";
 import { $, perform } from "./core/dom.js";
 import { parseDotPath } from "./core/routes.js";
 import { getDot, profileHash, state } from "./core/state.js";
+import { showPendingActions } from "./view/action-recovery.js";
 import { bindSearch, createAssistant, renderAssistantDirectory } from "./view/assistants.js";
 import { bootstrap, registerRepository } from "./view/bootstrap.js";
 import { bindComposer, focusComposer } from "./view/composer.js";
@@ -12,6 +13,7 @@ import { dot, draft, openDot } from "./view/sessions.js";
 import { openGroup, openTask } from "./view/task.js";
 
 bindComposer();
+window.addEventListener("pending-action", () => showPendingActions(openTask, openWorkspaceMemory));
 bindDotPanel(() => {
   renderAssistantDirectory();
   dot(state.dot);
@@ -73,4 +75,5 @@ perform(async () => {
   void api("/api/profile").then(({ displayName }) => showProfileName(displayName)).catch(() => {});
   window.addEventListener("popstate", () => perform(restorePage));
   await restorePage();
+  showPendingActions(openTask, openWorkspaceMemory);
 });

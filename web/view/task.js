@@ -1,4 +1,5 @@
 import { api } from "../core/api.js";
+import { submitAction } from "../core/actions.js";
 import { $, button, element, setPage, showDialog, showStatus } from "../core/dom.js";
 import { dotPath } from "../core/routes.js";
 import { focusComposer, setComposerText } from "./composer.js";
@@ -103,7 +104,7 @@ function scrollConversationToBottom(conversation) {
 
 export async function start(taskID, answer, resumeQuestionnaire, mentionOptions) {
   const generation = state.generation;
-  const run = await api("/api/tasks/" + taskID + "/runs", { answer, resumeQuestionnaire, ...mentionOptions });
+  const run = await submitAction("/api/tasks/" + taskID + "/runs", { answer, resumeQuestionnaire, ...mentionOptions });
   if (generation !== state.generation) return;
   if (state.task?.id !== taskID || !state.stream || state.stream.readyState === EventSource.CLOSED) {
     await openTask(taskID);

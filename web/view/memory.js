@@ -1,4 +1,5 @@
 import { api } from "../core/api.js";
+import { submitAction } from "../core/actions.js";
 import { $, button, dotIcon, element, perform, setPage, showDialog } from "../core/dom.js";
 import { state } from "../core/state.js";
 import { registerRepository } from "./bootstrap.js";
@@ -80,7 +81,7 @@ function renderProjectDetail(panel, entry, drafts, onSaved) {
       save.disabled = true;
       status.textContent = "";
       try {
-        const saved = await api("/api/workspace-memory/zhuma/" + entry.id, { summary: submitted });
+        const saved = await submitAction("/api/workspace-memory/zhuma/" + entry.id, { summary: submitted });
         if (drafts.get(entry.id) === submitted) drafts.delete(entry.id);
         if (summary.value === submitted) summary.value = saved.summary;
         status.textContent = "已保存 · " + memoryDate(saved.updatedAt);
@@ -125,7 +126,7 @@ function editReviewTitle(entry, onRenamed) {
       field.focus();
       throw new Error("请输入面经标题。");
     }
-    const saved = await api("/api/workspace-memory/review/" + entry.id + "/title", {
+    const saved = await submitAction("/api/workspace-memory/review/" + entry.id + "/title", {
       taskID: entry.taskID, title,
     });
     onRenamed(saved.title);
@@ -177,7 +178,7 @@ function renderReviewDetail(panel, entry, { onSaved, onDismissed, onRenamed }) {
           instruction.focus();
           throw new Error("请输入修改要求。");
         }
-        await api("/api/tasks/" + entry.taskID + "/runs", {
+        await submitAction("/api/tasks/" + entry.taskID + "/runs", {
           answer: "修改第 " + group.value + " 组：" + text,
           reviewDraftRunID: entry.id,
         });
@@ -186,7 +187,7 @@ function renderReviewDetail(panel, entry, { onSaved, onDismissed, onRenamed }) {
       instruction.focus();
     }, "memory-button"));
     actions.append(button("继续补充", async () => {
-      await api("/api/tasks/" + entry.taskID + "/runs", { answer: "补充面经", reviewDraftRunID: entry.id });
+      await submitAction("/api/tasks/" + entry.taskID + "/runs", { answer: "补充面经", reviewDraftRunID: entry.id });
       await openTask(entry.taskID);
     }, "memory-button"));
   }

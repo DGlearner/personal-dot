@@ -1,8 +1,14 @@
 import { api } from "../core/api.js";
-import { $, dotIcon, element, perform, showDialog } from "../core/dom.js";
+import { acknowledgeAction, submitAction } from "../core/actions.js";
+import { $, button, dotIcon, element, perform, showDialog } from "../core/dom.js";
 import { availableDots, getGroup, state, taskDot } from "../core/state.js";
-import { bootstrap } from "./bootstrap.js";
-import { start } from "./task.js";
+import { openTask, start } from "./task.js";
+
+async function whileSending(send) {
+  state.pending = true;
+  try { return await send(); }
+  finally { state.pending = false; }
+}
 
 function groupMembers() {
   const group = getGroup();
@@ -260,39 +266,39 @@ export function bindComposer() {
       routingFeedback.hidden = true;
       const generation = state.generation;
       let autoRoute;
+      let routeKey;
       if (group && !parsed.mentions.length && !state.handoff && !state.evidenceFrom && !state.resumeSource) {
-        state.pending = true;
         routingFeedback.textContent = "正在选择合适的 Dot…";
         routingFeedback.hidden = false;
         try {
-          autoRoute = await api("/api/groups/" + group.id + "/route", { message: prompt, taskID: state.task?.id });
+          const routed = await whileSending(() => submitAction(
+            "/api/groups/" + group.id + "/route", { message: prompt, taskID: state.task?.id }, { retain: true },
+          ));
+          autoRoute = routed.result;
+          routeKey = routed.key;
         } finally {
-          state.pending = false;
           if (generation === state.generation) routingFeedback.hidden = true;
         }
         if (generation !== state.generation || readDraft() !== originalPrompt) return;
         if (autoRoute.action === "clarify") {
-          routingFeedback.replaceChildren(element("span", "你希望哪位 Dot 接手？"), ...groupMembers().map(({ id, name }) => {
-            const choice = element("button", name, "prompt-suggestion");
-            choice.type = "button";
-            choice.onclick = () => {
+          acknowledgeAction(routeKey);
+          routingFeedback.replaceChildren(element("span", "你希望哪位 Dot 接手？"), ...groupMembers().map(({ id, name }) =>
+            button(name, () => {
               setComposerText("@" + id + " " + originalPrompt);
               $("compose").requestSubmit();
-            };
-            return choice;
-          }));
+            }, "prompt-suggestion")));
           routingFeedback.hidden = false;
           return;
         }
       }
       const recipient = autoRoute?.ownerId ?? (parsed.mentions.includes(state.dot) ? state.dot : parsed.mentions[0] ?? state.dot);
       const respondents = autoRoute?.respondentIds ?? parsed.mentions;
-      const mentionOptions = respondents.length || autoRoute ? {
+      const mentionOptions = {
         mentions: respondents.length ? respondents : undefined,
         mentionRepositoryID: recipient !== "zhuma" && respondents.includes("zhuma") ? $("repo").value || undefined : undefined,
         autoClaim: autoRoute ? true : undefined,
         turnID: autoRoute?.turnID,
-      } : undefined;
+      };
       const mode = recipient === "zhuma" ? "inspect" :
         ["review", "resume"].includes(recipient) ? recipient : "chat";
       const githubLink = mode === "inspect" && prompt
@@ -300,63 +306,50 @@ export function bindComposer() {
         ?.map((link) => link.replace(/[),.;]+$/, ""))
         .find((link) => /^https:\/\/github\.com\/[\w-]+\/[\w.-]+(?:\/commit\/[a-f\d]{40})?\/?$/i.test(link));
       const task = state.task && taskDot(state.task) === recipient && autoRoute?.action !== "new_task" ? state.task : null;
-      if (task && !githubLink) {
-        state.pending = true;
-        try {
-          const repositoryID = $("repo").value;
-          const runOptions = mode === "inspect" && !task.groupID && !task.repositoryID && !task.activeRepositorySource && repositoryID
-            ? { repositorySelection: {
-              repositoryID,
-              ref: $("ref").value.trim() || undefined,
-              readScope: $("read-scope").value.trim() || undefined,
-            } }
-            : mentionOptions;
-          await start(task.id, prompt, undefined, runOptions);
-          if (state.task?.id === task.id && readDraft() === originalPrompt) setComposerText("");
-        } finally {
-          state.pending = false;
-        }
-        return;
-      }
       let repositoryID = $("repo").value;
-      const create = async (resumeInput) => {
-        state.pending = true;
-        try {
-          if (githubLink) {
-            const { repository } = await api("/api/repositories", { path: githubLink });
-            if (generation !== state.generation) return;
-            repositoryID = repository.id;
-            if (prompt === githubLink) prompt = "分析这个 GitHub 仓库在指定提交中的主要内容，给出源码依据。";
-          }
-          const task = await api("/api/tasks", {
-            mode,
-            prompt,
-            customDotID: mode === "chat" ? recipient : undefined,
-            groupID: state.groupID ?? undefined,
-            repositoryID: mode === "inspect" ? repositoryID || undefined : undefined,
-            resumeInput,
-            ref: mode === "inspect" && repositoryID && !githubLink ? $("ref").value.trim() || undefined : undefined,
-            handoffFrom: state.handoff || undefined,
-            evidenceFrom: state.evidenceFrom || undefined,
-            readScope: mode === "inspect" && repositoryID ? $("read-scope").value.trim() || undefined : undefined,
-          });
-          if (generation === state.generation) setComposerText("");
-          await bootstrap();
-          if (generation !== state.generation) return;
-          if (githubLink) $("repo").value = repositoryID;
-          await start(task.id, undefined, undefined, mentionOptions);
-        } finally {
-          state.pending = false;
-        }
-      };
-      const source = mode === "resume" ? state.resumeSource : undefined;
-      if (source) {
-        openResumeQuestionnaire(source, (fields) => create({
-          ...fields, sourceTaskID: source.sourceTaskID, sourceRunID: source.sourceRunID,
-        }));
-      } else {
-        await create();
+      const ref = $("ref").value.trim() || undefined;
+      const readScope = $("read-scope").value.trim() || undefined;
+      if (task && !githubLink) {
+        const runOptions = mode === "inspect" && !task.groupID && !task.repositoryID && !task.activeRepositorySource && repositoryID
+          ? { repositorySelection: { repositoryID, ref, readScope } } : mentionOptions;
+        return whileSending(async () => {
+          await start(task.id, prompt, undefined, runOptions);
+          if (routeKey) acknowledgeAction(routeKey);
+          if (state.task?.id === task.id && readDraft() === originalPrompt) setComposerText("");
+        });
       }
+      const create = (resumeInput) => whileSending(async () => {
+        if (githubLink) {
+          const { repository } = await submitAction("/api/repositories", { path: githubLink });
+          if (generation !== state.generation) return;
+          repositoryID = repository.id;
+          if (prompt === githubLink) prompt = "分析这个 GitHub 仓库在指定提交中的主要内容，给出源码依据。";
+        }
+        const repositoryOptions = mode === "inspect" && repositoryID ? {
+          repositoryID, readScope, ref: githubLink ? undefined : ref,
+        } : {};
+        const { result: task, key } = await submitAction("/api/tasks", {
+          mode, prompt, resumeInput,
+          ...repositoryOptions,
+          customDotID: mode === "chat" ? recipient : undefined,
+          groupID: group?.id,
+          handoffFrom: state.handoff || undefined,
+          evidenceFrom: state.evidenceFrom || undefined,
+        }, { retain: true });
+        if (generation !== state.generation) return;
+        if (!state.tasks.some(({ id }) => id === task.id)) state.tasks.unshift(task);
+        await openTask(task.id);
+        if (state.task?.id !== task.id) return;
+        acknowledgeAction(key);
+        if (githubLink) $("repo").value = repositoryID;
+        await start(task.id, undefined, undefined, mentionOptions);
+        if (routeKey) acknowledgeAction(routeKey);
+      });
+      const source = mode === "resume" ? state.resumeSource : undefined;
+      if (!source) return create();
+      openResumeQuestionnaire(source, (fields) => create({
+        ...fields, sourceTaskID: source.sourceTaskID, sourceRunID: source.sourceRunID,
+      }));
     });
   };
 }

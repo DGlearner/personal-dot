@@ -1,5 +1,6 @@
 import MarkdownIt from "/assets/markdown.js";
 import { api } from "../core/api.js";
+import { submitAction } from "../core/actions.js";
 import { $, button, dotIcon, element, showDialog } from "../core/dom.js";
 
 const markdown = new MarkdownIt({ html: false, breaks: true }).disable("image");
@@ -192,7 +193,7 @@ export function openInterviewSave(entry, onSaved) {
       name.focus();
       throw new Error("请输入面经名称。");
     }
-    const saved = await api("/api/workspace-memory/review/" + entry.id, {
+    const saved = await submitAction("/api/workspace-memory/review/" + entry.id, {
       taskID: entry.taskID,
       title: name.value.trim(),
       interviewDate: date.value || undefined,
@@ -340,8 +341,8 @@ export function openResumeSave(entry, saved, onSaved) {
     const url = "/api/workspace-memory/resume/" + entry.id;
     const payload = { title, resumeDate: date.value, content: content.value.trim() };
     const result = saved
-      ? await api(url + "/edit", payload)
-      : await api(url, { ...payload, taskID: entry.taskID });
+      ? await submitAction(url + "/edit", payload)
+      : await submitAction(url, { ...payload, taskID: entry.taskID });
     await onSaved(result);
   }, "保存");
   name.focus();
