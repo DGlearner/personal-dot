@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { InterviewReview, Operation, ReviewCandidate, Run, Task } from "../types.js";
@@ -19,9 +19,13 @@ export class Store {
     return typeof row?.receipt === "string" ? JSON.parse(row.receipt) : undefined;
   }
   readonly db: DatabaseSync;
+  private readonly path: string;
+  private owner?: { release: () => void };
+  private transactionDepth = 0;
   constructor(path = resolve(".runtime/personal-dot.sqlite")) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
+    this.path = path === ":memory:" ? path : realpathSync.native(path);
     this.db.exec(`
       PRAGMA journal_mode=WAL;
       CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(kind,id));
@@ -32,15 +36,39 @@ export class Store {
   }
 
   transaction<T>(fn: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE");
+    const savepoint = this.transactionDepth ? `nested_${this.transactionDepth}` : undefined;
+    this.db.exec(savepoint ? `SAVEPOINT ${savepoint}` : "BEGIN IMMEDIATE");
+    this.transactionDepth++;
     try {
       const result = fn();
-      this.db.exec("COMMIT");
+      this.db.exec(savepoint ? `RELEASE ${savepoint}` : "COMMIT");
       return result;
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      this.db.exec(savepoint ? `ROLLBACK TO ${savepoint}; RELEASE ${savepoint}` : "ROLLBACK");
+      throw error;
+    } finally {
+      this.transactionDepth--;
+    }
+  }
+
+  acquireRuntime() {
+    if (this.owner) throw new Error("DATABASE_BUSY");
+    // Keep the ownership transaction in a separate file so application writes can commit normally.
+    const lock = this.path === ":memory:" ? undefined : new DatabaseSync(this.path + ".owner.sqlite");
+    try {
+      lock?.exec("PRAGMA busy_timeout=0; BEGIN IMMEDIATE");
+    } catch (error) {
+      lock?.close();
+      if ((error as { errcode?: number }).errcode === 5) throw new Error("DATABASE_BUSY");
       throw error;
     }
+    const owner = { release: () => {
+      if (this.owner !== owner) return;
+      lock?.close();
+      this.owner = undefined;
+    } };
+    this.owner = owner;
+    return owner.release;
   }
 
   put<T extends { id: string }>(kind: string, item: T): T {
@@ -278,6 +306,7 @@ export class Store {
   }
 
   recover() {
+    if (!this.owner) throw new Error("DATABASE_OWNER_REQUIRED");
     this.transaction(() => {
       for (const operation of this.list<Operation>("operation")) {
         if (operation.state === "running")
@@ -304,5 +333,6 @@ export class Store {
 
   close() {
     this.db.close();
+    this.owner?.release();
   }
 }

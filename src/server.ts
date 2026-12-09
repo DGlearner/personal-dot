@@ -48,7 +48,7 @@ export function createApp(options: {
     options.tracing,
   );
   const operation = createOperation(store);
-  store.recover();
+  let releaseRuntime: (() => void) | undefined;
 
   app.addHook("onRequest", async (request) => {
     const host = request.headers.host ?? "";
@@ -97,10 +97,22 @@ export function createApp(options: {
   registerWebRoutes(app, web);
   registerObservabilityRoutes(app, store, options.langfuseReader);
 
+  app.addHook("onReady", async () => {
+    const release = store.acquireRuntime();
+    try {
+      store.recover();
+      releaseRuntime = release;
+    } catch (error) {
+      release();
+      throw error;
+    }
+  });
+
   app.addHook("preClose", async () => {
     await runtime.close();
     await options.tracing?.close().catch(() => console.warn("LANGFUSE_FLUSH_FAILED"));
   });
+  app.addHook("onClose", async () => releaseRuntime?.());
   return app;
 }
 
@@ -124,10 +136,13 @@ if (
   };
   process.once("SIGINT", () => void close());
   process.once("SIGTERM", () => void close());
-  console.log(
-    await app.listen({
+  try {
+    console.log(await app.listen({
       host: "127.0.0.1",
       port: Number(process.env.PERSONAL_DOT_PORT ?? 4316),
-    }),
-  );
+    }));
+  } catch (error) {
+    await close();
+    throw error;
+  }
 }
