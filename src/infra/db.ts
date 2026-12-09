@@ -308,10 +308,6 @@ export class Store {
   recover() {
     if (!this.owner) throw new Error("DATABASE_OWNER_REQUIRED");
     this.transaction(() => {
-      for (const operation of this.list<Operation>("operation")) {
-        if (operation.state === "running")
-          this.put("operation", { ...operation, state: "unknown" });
-      }
       for (const task of this.list<Task>("task")) {
         if (!["planning", "executing", "verifying"].includes(task.status))
           continue;
@@ -328,7 +324,21 @@ export class Store {
           reason: "RUN_INTERRUPTED",
         });
       }
+      for (const operation of this.list<Operation>("operation")) {
+        if (operation.state !== "running") continue;
+        const task = operation.cancelRunID && operation.resource ? this.get<Task>("task", operation.resource) : undefined;
+        if (task && task.runID === operation.cancelRunID) {
+          this.put<Operation>("operation", { ...operation, state: "done", response: task });
+        } else {
+          const state = operation.recovery === "retryable" && !operation.cancelRunID ? "retryable" : "unknown";
+          this.put<Operation>("operation", { ...operation, state });
+        }
+      }
     });
+  }
+
+  removeOperation(id: string) {
+    this.db.prepare("DELETE FROM records WHERE kind='operation' AND id=?").run(id);
   }
 
   close() {

@@ -4,7 +4,7 @@ import type { Store } from "../infra/db.js";
 import type { GitWorkspace } from "../infra/git.js";
 import type { Repository } from "../types.js";
 import { digest } from "../utils.js";
-import type { OperationHandler } from "./operation.js";
+import { completeOperation, type OperationHandler } from "./operation.js";
 import { input, none, param } from "./request.js";
 
 export function registerTaskChangeRoutes(
@@ -42,15 +42,15 @@ export function registerTaskChangeRoutes(
   app.post("/api/tasks/:id/release", async (request) => {
     input(request, none);
     const taskID = param(request);
-    return operation(request, taskID, false, async () => {
+    return operation(request, taskID, true, async (item) => {
       const task = store.task(taskID);
       if (task.workspaceMode === "current" || task.status !== "completed" ||
           !task.commitSha || runtime.running(taskID))
         throw new Error("WORKTREE_NOT_READY");
-      if (!task.worktreePath) return task;
+      if (!task.worktreePath) return completeOperation(store, item, () => task);
       const repository = store.require<Repository>("repository", task.repositoryID!);
       await git.releaseWorktree(repository, task);
-      return store.transaction(() => {
+      return completeOperation(store, item, () => {
         const released = store.saveTask({ ...task, worktreePath: null });
         store.event(taskID, null, "worktree_released", { commitSha: task.commitSha });
         return released;

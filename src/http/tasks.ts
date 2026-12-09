@@ -7,7 +7,7 @@ import type { Store } from "../infra/db.js";
 import { repoPath, repoReadPath, type GitWorkspace } from "../infra/git.js";
 import type { ChatGroup, CustomDot, Repository, Run, Task } from "../types.js";
 import { id, now } from "../utils.js";
-import type { OperationHandler } from "./operation.js";
+import { completeOperation, type OperationHandler } from "./operation.js";
 import { input, none, object, param, string } from "./request.js";
 
 const verificationProfile = object({
@@ -69,7 +69,7 @@ export function registerTaskRoutes(
     return operation(
       request,
       undefined,
-      false,
+      "retryable",
       async (pending) => {
         const dotID = args.mode === "inspect" || args.mode === "edit" ? "zhuma" : args.mode;
         if (String(args.mode) === "edit") throw new Error("FORBIDDEN");
@@ -180,10 +180,9 @@ export function registerTaskRoutes(
           },
         };
         const tracked = { ...pending, resource: task.id };
-        return store.transaction(() => {
+        return completeOperation(store, tracked, () => {
           store.saveTask(task);
           store.event(task.id, null, "task_created", { status: task.status });
-          store.put("operation", { ...tracked, state: "done", response: task });
           return task;
         });
       },
@@ -280,7 +279,7 @@ export function registerTaskRoutes(
       }),
     );
     const taskID = param(request);
-    const run = await operation(request, taskID, false, async (item) => {
+    const run = await operation(request, taskID, "retryable", async (item) => {
       const task = store.task(taskID);
       if (args.turnID && !args.autoClaim) throw new Error("INVALID_INPUT");
       if (args.repositorySelection) {
@@ -310,7 +309,7 @@ export function registerTaskRoutes(
           const boundRunID = turn.runID;
           if (boundRunID) {
             if (turn.startFingerprint && turn.startFingerprint !== item.fingerprint) throw new Error("IDEMPOTENCY_CONFLICT");
-            return store.require<Run>("run", boundRunID);
+            return completeOperation(store, item, () => store.require<Run>("run", boundRunID));
           }
         }
         return runtime.start(task, args.answer, item, false, undefined, undefined, undefined, undefined,
@@ -347,10 +346,12 @@ export function registerTaskRoutes(
   app.post("/api/tasks/:id/cancel", async (request) => {
     input(request, none);
     const taskID = param(request);
-    return operation(request, taskID, false, async () => {
+    return operation(request, taskID, "retryable", async (item) => {
       if (!runtime.running(taskID)) throw new Error("TASK_NOT_STARTABLE");
+      const tracked = { ...item, cancelRunID: store.task(taskID).runID };
+      store.put("operation", tracked);
       await runtime.cancel(taskID);
-      return store.task(taskID);
+      return completeOperation(store, tracked, () => store.task(taskID));
     });
   });
 }

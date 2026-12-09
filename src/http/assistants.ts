@@ -52,7 +52,7 @@ export function registerAssistantRoutes(
         return response;
       });
     };
-    return request.headers["idempotency-key"] === undefined ? route() : operation(request, undefined, true, route);
+    return request.headers["idempotency-key"] === undefined ? route() : operation(request, undefined, "retryable", route);
   });
   app.post("/api/dots/:id/settings", async (request) => {
     const dotID = param(request);

@@ -276,7 +276,11 @@ export type Memory = {
 export type Operation = {
   id: string;
   fingerprint: string;
-  state: "running" | "done" | "unknown";
+  state: "running" | "done" | "unknown" | "resolved" | "retryable";
+  recovery?: "retryable" | "external";
+  cancelRunID?: string;
+  route?: string;
+  resolution?: { note: string; at: string };
   resource?: string;
   response?: unknown;
 };

@@ -80,7 +80,7 @@ export function createApp(options: {
         ? 403
         : code === "NOT_FOUND"
           ? 404
-          : /CONFLICT|UNKNOWN|STALE|NOT_STARTABLE|NOT_READY|BUSY/.test(code)
+          : /CONFLICT|UNKNOWN|RESOLVED|STALE|NOT_STARTABLE|NOT_READY|BUSY/.test(code)
             ? 409
             : (statusCode ?? 400);
     reply.code(status).send({ error: code });

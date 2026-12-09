@@ -6,8 +6,8 @@ import type { Store } from "../infra/db.js";
 import { githubRepository, type GitWorkspace } from "../infra/git.js";
 import { availableModels, type PiModel } from "../infra/model.js";
 import type { ChatGroup, CustomDot, DotSettings, Operation, Repository } from "../types.js";
-import { id } from "../utils.js";
-import type { OperationHandler } from "./operation.js";
+import { id, now } from "../utils.js";
+import { completeOperation, type OperationHandler } from "./operation.js";
 import { input, object, param, string } from "./request.js";
 
 export function registerWorkbenchRoutes(
@@ -40,38 +40,52 @@ export function registerWorkbenchRoutes(
   app.get("/api/operations/:id", async (request) =>
     store.require<Operation>("operation", param(request)),
   );
+  app.get("/api/operations", async (request) => {
+    const { resource } = request.query as { resource?: unknown };
+    if (resource !== undefined && (typeof resource !== "string" || resource.length > 200)) throw new Error("INVALID_INPUT");
+    return store.list<Operation>("operation").filter((item) => item.state === "unknown" &&
+      (resource === undefined || item.resource === resource));
+  });
+  app.post("/api/operations/:id/resolve", async (request) => {
+    const key = param(request);
+    const { note } = input(request, object({ note: string(1000) }));
+    if (!note.trim()) throw new Error("INVALID_INPUT");
+    const unknown = store.require<Operation>("operation", key);
+    return operation(request, unknown.resource, false, () => {
+      const item = store.require<Operation>("operation", key);
+      if (item.state !== "unknown") throw new Error("OPERATION_NOT_READY");
+      return store.put<Operation>("operation", { ...item, state: "resolved", resolution: { note: note.trim(), at: now() } });
+    });
+  });
   app.post("/api/repositories", async (request) => {
     const args = input(
       request,
       object({ path: string(1500), ref: Type.Optional(string(200)) }),
     );
-    return operation(request, undefined, false, async () => {
+    return operation(request, undefined, "retryable", async (item) => {
       const remote = githubRepository(args.path);
       if (remote) {
         const previous = remote.commit && store.list<Repository>("repository").find(
           (entry) => entry.sourceURL === remote.sourceURL && entry.defaultRef === remote.commit,
         );
-        if (previous)
-          return { repository: previous, commitSha: previous.defaultRef, status: { branch: "snapshot", dirty: false } };
+        if (previous) return completeOperation(store, item, () => ({ repository: previous,
+          commitSha: previous.defaultRef, status: { branch: "snapshot", dirty: false } }));
         const { path, sha } = await git.fetchGitHub(remote);
-        const repository = store.put<Repository>("repository", {
-          id: id(), name: remote.name, path, defaultRef: sha, sourceURL: remote.sourceURL,
-        });
-        return { repository, commitSha: sha, status: { branch: "snapshot", dirty: false } };
+        return completeOperation(store, item, () => ({
+          repository: store.put<Repository>("repository", { id: id(), name: remote.name, path, defaultRef: sha, sourceURL: remote.sourceURL }),
+          commitSha: sha, status: { branch: "snapshot", dirty: false },
+        }));
       }
       const path = await git.root(args.path);
       const ref = args.ref ?? "HEAD";
       const commitSha = await git.resolveCommit({ path }, ref);
-      const previous = store
-        .list<Repository>("repository")
-        .find((repo) => repo.path === path);
-      const repository = store.put("repository", {
-        id: previous?.id ?? id(),
-        name: basename(path),
-        path,
-        defaultRef: ref,
+      const next = { id: id(), name: basename(path), path, defaultRef: ref };
+      const status = await git.status(next);
+      return completeOperation(store, item, () => {
+        const previous = store.list<Repository>("repository").find((repo) => repo.path === path);
+        const repository = store.put("repository", { ...next, id: previous?.id ?? next.id });
+        return { repository, commitSha, status };
       });
-      return { repository, commitSha, status: await git.status(repository) };
     });
   });
 }
