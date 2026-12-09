@@ -452,10 +452,13 @@ export function renderReceipt(receipt, reply, messages, details, outcome, taskID
     reply.append(sources);
   }
   if (hasClaims) {
+    if (receipt.guideSummary && !alreadyShown(receipt.guideSummary))
+      reply.append(element("p", receipt.guideSummary, "reply-result"));
     const claims = element("ol", undefined, "evidence-claims");
     const labels = { supported: "有支持", partial: "部分支持", insufficient: "证据不足" };
     for (const claim of receipt.claims) {
       const item = element("li");
+      if (claim.title) item.append(element("strong", claim.title));
       const text = element("div");
       renderMarkdown(text, claim.conclusion);
       item.append(text);

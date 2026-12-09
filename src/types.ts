@@ -14,12 +14,12 @@ export type CustomDot = { id: string; name: string; role: string };
 export type DotSettings = { id: string; name: string; modelID: string | null };
 export type ChatGroup = { id: string; name: string; goal: string; memberIDs: string[] };
 export type Repository = {
-  archivedAt?: string;
   id: string;
   name: string;
   path: string;
   defaultRef: string;
   sourceURL?: string;
+  archivedAt?: string;
 };
 export type VerificationProfile = {
   image: string;
@@ -70,6 +70,7 @@ export type Task = {
 };
 export type EvidenceClaim = {
   id: string;
+  title?: string;
   conclusion: string;
   support: "supported" | "partial" | "insufficient";
   evidenceIDs: string[];
@@ -96,6 +97,7 @@ export type Receipt = {
   conclusion: string;
   citations: Citation[];
   claims?: EvidenceClaim[];
+  guideSummary?: string;
   evidenceSource?: { taskID: string; runID: string };
   overviewSource?: { repositoryID: string; commitSha: string };
   repositorySource?: { repositoryID: string; commitSha: string; readScope?: string };

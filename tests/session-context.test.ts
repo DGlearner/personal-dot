@@ -148,7 +148,7 @@ test("筑码私聊保留上文，并在原会话选择固定仓库后查证", as
     const toolbox = await run({ answer: "你能否看得到你能调用哪些工具" }, ordinaryID);
     const toolList = toolbox.receipt?.conclusion ?? "";
     const listed = [...toolList.matchAll(/^- `(\w+)`$/gm)].map((match) => match[1]);
-    assert.deepEqual(listed, ["search_memory", "ask_user", "list_repo_files", "search_repo", "read_repo_lines", "record_evidence"]);
+    assert.deepEqual(listed, ["search_memory", "ask_user", "find_repo_evidence", "list_repo_files", "search_repo", "read_repo_lines", "record_evidence"]);
     assert.match(toolList, new RegExp("可调用 " + listed.length + " 个工具"));
     assert.equal(store.require<Run>("run", toolbox.runID!).usage?.requests, 0);
     const pin = await run({ answer: "你是只能够查到" + sha.slice(0, 8) + "这个提交吗" }, ordinaryID);
@@ -346,9 +346,11 @@ test("component lookup omits unrelated history and uses the second request to fi
     assert.match(followUp.receipt?.gaps.join("\n") ?? "", /未找到可引用的仓库证据/);
     assert.equal(requests, 3);
     const incomplete = await ask("fixture用途", "lookup-incomplete");
-    assert.equal(incomplete.status, "completed");
+    assert.equal(incomplete.status, "awaiting_user");
     assert.match(incomplete.receipt?.conclusion ?? "", /用于演示/);
     assert.equal(incomplete.receipt?.citations[0]?.path, "answer.mjs");
+    assert.equal(incomplete.receipt?.claims, undefined);
+    assert.match(incomplete.receipt?.gaps.join("\n") ?? "", /尚未形成可逐条核对的主张/);
     assert.equal(requests, 6);
     const classified = await ask("为什么这个仓库需要 fixture？", "lookup-classified");
     assert.equal(classified.status, "completed");

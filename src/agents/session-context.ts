@@ -57,14 +57,22 @@ export function restoreConversation(
   return history.reverse();
 }
 
-export function compactContext(messages: AgentMessage[], limit: number) {
+export function compactContext(messages: AgentMessage[], limit: number, preserveToolResults: readonly string[] = []) {
   const before = estimateContext(messages);
   if (before <= limit) return { messages, before, after: before };
   const retained = [...messages];
   let after = before;
   const resultIndices = messages.flatMap((message, index) =>
     message.role === "toolResult" ? [index] : []);
-  for (const indices of [resultIndices.slice(0, -1), resultIndices.slice(-1)]) {
+  const preserved = resultIndices.filter((index) => {
+    const message = messages[index]!;
+    return message.role === "toolResult" && preserveToolResults.includes(message.toolName);
+  });
+  const background = resultIndices.filter((index) => !preserved.includes(index));
+  const groups = preserved.length
+    ? [background, preserved.slice(0, -1), preserved.slice(-1)]
+    : [resultIndices.slice(0, -1), resultIndices.slice(-1)];
+  for (const indices of groups) {
     for (const excerpt of [2400, 600, 0]) {
       for (const index of indices) {
         const message = messages[index]!;
@@ -72,9 +80,10 @@ export function compactContext(messages: AgentMessage[], limit: number) {
         const content = message.content.map((part) => {
           if (part.type !== "text" || part.text.length <= excerpt) return part;
           const half = Math.floor(excerpt / 2);
-          const text = half
+          const kept = preserved.includes(index) ? shortenEvidence(part.text, half) : undefined;
+          const text = kept ?? (half
             ? part.text.slice(0, half) + "\n[中间工具输出已压缩]\n" + part.text.slice(-half)
-            : "[工具输出已压缩，需要时重新查证]";
+            : "[工具输出已压缩，需要时重新查证]");
           return { ...part, text };
         });
         retained[index] = { ...message, content };
@@ -84,4 +93,21 @@ export function compactContext(messages: AgentMessage[], limit: number) {
     }
   }
   return { messages: retained, before, after };
+}
+
+function shortenEvidence(text: string, maxChars: number) {
+  try {
+    const value = JSON.parse(text);
+    const entries: { evidenceID: string; text: string }[] = Array.isArray(value?.evidence) ? value.evidence : [value];
+    if (!entries.length || !entries.every((entry) => typeof entry?.evidenceID === "string" && typeof entry.text === "string"))
+      return;
+    const perEntry = Math.floor(maxChars / entries.length);
+    const shortened = entries.map((entry) => ({
+      ...entry,
+      text: entry.text.length > perEntry ? entry.text.slice(0, perEntry) + "\n[片段已缩短]" : entry.text,
+    }));
+    return JSON.stringify(Array.isArray(value.evidence) ? { ...value, evidence: shortened } : shortened[0]);
+  } catch {
+    return;
+  }
 }

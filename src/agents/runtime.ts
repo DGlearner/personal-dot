@@ -177,7 +177,8 @@ export class DotRuntime {
     mentions?: GroupRunOptions,
   ) {
     const signal = controller.signal;
-    const budget = this.budgetFor(task, sourceOnly);
+    let budget = this.budgetFor(task, sourceOnly);
+    let budgetRaised = false;
     let answerText = "";
     let pending: string | undefined;
     let failure: string | undefined;
@@ -192,6 +193,8 @@ export class DotRuntime {
       totalTokens: 0,
     };
     let toolCalls = 0;
+    let failureDetail: "phase_budget" | undefined;
+    let reservedTool: string | undefined;
     const repeated = new Map<string, number>();
     const event = (type: string, data: unknown) => this.store.event(task.id, run.id, type, data);
     const sandbox = this.sandbox;
@@ -221,7 +224,8 @@ export class DotRuntime {
         this.store.saveTask({ ...savedTask, title, status, receipt,
           evidenceHandoff: verifiedHandoff ?? savedTask.evidenceHandoff });
         this.store.put("run", { ...run, status, reason, usage, repositorySource });
-        event("run_stopped", { status, reason, receipt, usage });
+        event("run_stopped", { status, reason, receipt, usage,
+          budget: { tokens: budget.tokens, requests: budget.requests, tools: budget.tools }, toolCalls });
       });
     };
     const finish = (status: TaskStatus, receipt: Receipt, reason?: string, commit?: () => void) =>
@@ -367,6 +371,17 @@ export class DotRuntime {
             run.repositorySource = source;
           }
           : undefined,
+        raiseBudget: (limits, reason) => {
+          if (budgetRaised || task.groupID || task.collaboration || collaboration ||
+              signal.aborted || limits.tokens > 48_000 || limits.requests > 12 ||
+              limits.tokens < budget.tokens || limits.requests < budget.requests ||
+              (limits.tokens === budget.tokens && limits.requests === budget.requests))
+            return false;
+          budgetRaised = true;
+          budget = { ...budget, ...limits };
+          event("budget_changed", { reason, limits, requests: usage.requests, totalTokens: usage.totalTokens });
+          return true;
+        },
         selectedDraftRunID: reviewDraftRunID,
         modelAvailable: live,
         runWorkflow: async (name, work, limits = budget) => {
@@ -455,6 +470,7 @@ export class DotRuntime {
         provider.model, historyPolicy?.tokens ?? Math.floor(limit / 2),
       );
       let estimatedInput = 0;
+      let requestPhase: "locate" | "evidence" | "summary" | undefined;
       let inputMultiplier = 1;
       const tools = [...sharedTools, ...execution.tools];
       if (execution.describeTools) {
@@ -484,10 +500,11 @@ export class DotRuntime {
         toolExecution: "sequential",
         transformContext: async (messages) => {
           const remaining = budget.tokens - usage.totalTokens;
-          const target = policy?.fitInputToBudget && usage.requests < budget.requests && remaining >= 256
+          const budgetTarget = policy?.fitInputToBudget && usage.requests < budget.requests && remaining >= 256
             ? Math.min(limit, Math.max(0, Math.floor((remaining - 1_024) / inputMultiplier)))
             : limit;
-          const compacted = compactContext(messages, target);
+          const target = Math.min(budgetTarget, policy?.contextInputLimit ?? limit);
+          const compacted = compactContext(messages, target, policy?.preserveToolResults);
           if (compacted.after > limit) {
             failure = "CONTEXT_LIMIT";
             throw new Error(failure);
@@ -504,24 +521,45 @@ export class DotRuntime {
           const plan = policy?.request?.({
             remainingTokens: remaining,
             remainingRequests: budget.requests - usage.requests,
+            remainingTools: budget.tools - toolCalls,
             plannedInput: estimateContext(context.messages) * inputMultiplier,
+            tokenLimit: budget.tokens,
           });
-          const requestContext = plan?.instruction ? {
+          let requestContext = plan?.instruction ? {
             ...context,
             messages: [...context.messages, { role: "user" as const, timestamp: Date.now(), content: plan.instruction }],
           } : context;
+          const updatedRemaining = budget.tokens - usage.totalTokens;
+          const available = Math.min(updatedRemaining, plan?.tokenAllowance ?? updatedRemaining);
+          if (plan?.tokenAllowance !== undefined && available >= 256) {
+            const stageInputLimit = Math.max(0, Math.floor((available - 512) / inputMultiplier));
+            const compacted = compactContext(requestContext.messages, stageInputLimit, policy?.preserveToolResults);
+            if (compacted.after < compacted.before) {
+              event("context_compacted", { before: compacted.before, after: compacted.after, limit: stageInputLimit });
+              requestContext = { ...requestContext, messages: compacted.messages as typeof context.messages };
+            }
+          }
           estimatedInput = estimateContext(requestContext.messages);
           const plannedInput = Math.ceil(estimatedInput * inputMultiplier);
           const requestedOutput = plan?.maxTokens ?? 2_048;
-          const maxTokens = policy?.fitInputToBudget ? Math.min(requestedOutput, remaining - plannedInput) : requestedOutput;
-          if (usage.requests >= budget.requests || remaining < maxTokens || maxTokens < 256) {
+          const maxTokens = policy?.fitInputToBudget ? Math.min(requestedOutput, available - plannedInput) : requestedOutput;
+          if (usage.requests >= budget.requests || updatedRemaining < maxTokens || maxTokens < 256) {
             failure = "BUDGET_EXHAUSTED";
+            if (usage.requests < budget.requests && available < updatedRemaining &&
+                maxTokens < 256 && updatedRemaining - plannedInput >= 256)
+              failureDetail = "phase_budget";
+            event("budget_stop", { reason: usage.requests >= budget.requests ? "request_limit" : "token_preflight",
+              phase: plan?.phase, detail: failureDetail,
+              requests: usage.requests, totalTokens: usage.totalTokens, limits: { tokens: budget.tokens, requests: budget.requests } });
             throw new Error(failure);
           }
           const preferredTool = plan?.tool;
+          reservedTool = plan?.reserveToolFor;
+          requestPhase = plan?.phase;
           usage.requests++;
-          event("model_requested", { request: usage.requests, estimatedInput, plannedInput, maxTokens });
-          const conversationOptions = directConversation || preferredTool || plan?.noTools
+          event("model_requested", { request: usage.requests, estimatedInput, plannedInput, maxTokens,
+            phase: plan?.phase, tokenAllowance: plan?.tokenAllowance, reason: plan?.reason, toolCalls });
+          const conversationOptions = directConversation || preferredTool || plan?.noTools || policy?.useDirectModelOptions
             ? directConversationOptions(model) : {};
           if (plan?.resetAnswer) answerText = "";
           return provider.streamFn(model, requestContext, {
@@ -545,20 +583,32 @@ export class DotRuntime {
         },
         beforeToolCall: async (context) => {
           signal.throwIfAborted();
-          if (failure === "BUDGET_EXHAUSTED" && !pending && policy?.saveAfterBudget?.(context.toolCall.name))
+          const name = context.toolCall.name;
+          const canSaveAfterBudget = failure === "BUDGET_EXHAUSTED" && !pending && policy?.saveAfterBudget?.(name);
+          if (reservedTool && (!failure || canSaveAfterBudget)) {
+            const reason = policy?.blockTool?.(name);
+            if (reason) return { block: true, reason };
+            if (budget.tools - toolCalls <= 1 && name !== reservedTool)
+              return { block: true, reason: "剩余工具额度保留给最终提交。" };
+            if (budget.tools - toolCalls <= 0)
+              return { block: true, reason: "已达到本轮工具调用限制。" };
+          }
+          if (canSaveAfterBudget) {
+            if (reservedTool) ++toolCalls;
             return;
-          const key = digest([context.toolCall.name, context.toolCall.arguments]);
+          }
+          const key = digest([name, context.toolCall.arguments]);
           repeated.set(key, (repeated.get(key) ?? 0) + 1);
           if (++toolCalls > budget.tools || repeated.get(key)! > 2)
             failure = "TOOL_BUDGET_EXHAUSTED";
           if (failure || pending)
             return { block: true, reason: failure ?? "USER_REQUIRED" };
-          const reason = policy?.blockTool?.(context.toolCall.name);
+          const reason = !reservedTool && policy?.blockTool?.(name);
           if (reason) return { block: true, reason };
         },
         finishTurn: () => {
           if (failure || pending || execution.shouldEnd()) return { action: "end" };
-          const action = policy?.finishTurn?.(answerText, budget.requests - usage.requests);
+          const action = policy?.finishTurn?.(answerText, budget.requests - usage.requests, budget.tools - toolCalls);
           return action === "end" ? { action: "end" } : action === "continue" ? { action: "continue" } : undefined;
         },
       });
@@ -585,8 +635,12 @@ export class DotRuntime {
           const actualInput = input + cacheRead + cacheWrite;
           if (policy?.fitInputToBudget && estimatedInput > 0 && actualInput > 0)
             inputMultiplier = Math.max(inputMultiplier, Math.min(2, actualInput / estimatedInput));
-          event("model_usage", { request: usage.requests, estimatedInput, input, output, cacheRead, cacheWrite });
-          if (usage.totalTokens > budget.tokens) failure = "BUDGET_EXHAUSTED";
+          event("model_usage", { request: usage.requests, phase: requestPhase, estimatedInput, input, output, cacheRead, cacheWrite });
+          if (usage.totalTokens > budget.tokens) {
+            failure = "BUDGET_EXHAUSTED";
+            event("budget_stop", { reason: "provider_usage_overrun", requests: usage.requests,
+              totalTokens: usage.totalTokens, limits: { tokens: budget.tokens, requests: budget.requests } });
+          }
           const text = item.message.content
             .filter((part) => part.type === "text")
             .map((part) => part.text)
@@ -667,7 +721,7 @@ export class DotRuntime {
         : error instanceof Error && /^[A-Z_]{3,64}$/.test(error.message)
           ? error.message
           : "RUN_FAILED";
-      const outcome = prepared?.policy?.failure?.(reason, answerText);
+      const outcome = prepared?.policy?.failure?.(reason, answerText, failureDetail);
       if (outcome) return finish(outcome.status, outcome.receipt, outcome.reason);
       return finish(
         reason === "RUN_CANCELLED" ? "cancelled" : "failed",

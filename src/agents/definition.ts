@@ -14,6 +14,7 @@ export type RunContext = {
   answer?: string;
   sourceOnly?: string;
   rememberRepositorySource?: (source: NonNullable<Receipt["repositorySource"]>) => void;
+  raiseBudget?: (limits: { tokens: number; requests: number }, reason: string) => boolean;
   selectedDraftRunID?: string;
   modelAvailable?: boolean;
   runWorkflow?: <T>(name: string, work: (context: {
@@ -78,19 +79,28 @@ export type DotExecutionPolicy = {
   useLatestQuestion?: boolean;
   carryPreviousGaps?: boolean;
   fitInputToBudget?: boolean;
-  request?: (state: { remainingTokens: number; remainingRequests: number; plannedInput: number }) => {
+  useDirectModelOptions?: boolean;
+  preserveToolResults?: readonly string[];
+  contextInputLimit?: number;
+  request?: (state: {
+    remainingTokens: number; remainingRequests: number; remainingTools: number; plannedInput: number; tokenLimit: number;
+  }) => {
     instruction?: string;
     tool?: string;
     noTools?: boolean;
     maxTokens?: number;
     resetAnswer?: boolean;
+    phase?: "locate" | "evidence" | "summary";
+    tokenAllowance?: number;
+    reserveToolFor?: string;
+    reason?: string;
   };
   blockTool?: (name: string) => string | undefined;
   saveAfterBudget?: (name: string) => boolean;
   observeTool?: (name: string, result: unknown, isError: boolean) => string | undefined;
-  finishTurn?: (answer: string, remainingRequests: number) => "end" | "continue" | undefined;
+  finishTurn?: (answer: string, remainingRequests: number, remainingTools: number) => "end" | "continue" | undefined;
   acceptsText?: (usedSpecializedTool: boolean) => boolean;
-  failure?: (reason: string, answer: string) => RunOutcome | undefined;
+  failure?: (reason: string, answer: string, detail?: "phase_budget") => RunOutcome | undefined;
 };
 
 export type DotDefinition = {

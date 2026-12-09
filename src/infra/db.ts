@@ -144,6 +144,27 @@ export class Store {
     return rows.reverse().map((row) => String(row.message));
   }
 
+  lastRunStop(taskID: string) {
+    const row = this.db.prepare(`
+      SELECT data FROM timeline WHERE task = ? AND json_extract(data, '$.type') = 'run_stopped'
+      ORDER BY seq DESC LIMIT 1
+    `).get(taskID);
+    if (!row) return;
+    const stopped = JSON.parse(String(row.data)) as { runID: string; data: {
+      reason?: string; status: Run["status"]; usage?: Run["usage"];
+      receipt: NonNullable<Task["receipt"]>; budget?: { tokens: number };
+    } };
+    const recent = this.db.prepare(`
+      SELECT data FROM timeline WHERE task = ? AND json_extract(data, '$.runID') = ?
+        AND json_extract(data, '$.type') IN ('budget_stop', 'model_requested')
+      ORDER BY seq DESC LIMIT 2
+    `).all(taskID, stopped.runID).map(({ data }) => JSON.parse(String(data)) as {
+      type: string; data: { reason?: string; phase?: string; detail?: string; tokenAllowance?: number };
+    });
+    return { ...stopped.data, budgetStop: recent.find(({ type }) => type === "budget_stop")?.data,
+      lastRequest: recent.find(({ type }) => type === "model_requested")?.data };
+  }
+
   recentSourceRuns(taskID: string) {
     const rows = this.db.prepare(`
       SELECT json_extract(started.data, '$.data.answer') AS answer,
