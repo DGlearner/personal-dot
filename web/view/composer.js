@@ -303,7 +303,7 @@ export function bindComposer() {
         state.pending = true;
         try {
           const repositoryID = $("repo").value;
-          const runOptions = mode === "inspect" && !task.groupID && !task.repositoryID && repositoryID
+          const runOptions = mode === "inspect" && !task.groupID && !task.repositoryID && !task.activeRepositorySource && repositoryID
             ? { repositorySelection: {
               repositoryID,
               ref: $("ref").value.trim() || undefined,

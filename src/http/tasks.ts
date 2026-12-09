@@ -4,7 +4,7 @@ import type { DotRuntime } from "../agents/runtime.js";
 import { interviewRevisionNumber } from "../agents/interview-review/breakdown.js";
 import type { Store } from "../infra/db.js";
 import { repoPath, repoReadPath, type GitWorkspace } from "../infra/git.js";
-import type { ChatGroup, CustomDot, Repository, Task } from "../types.js";
+import type { ChatGroup, CustomDot, Repository, Run, Task } from "../types.js";
 import { id, now } from "../utils.js";
 import type { OperationHandler } from "./operation.js";
 import { input, none, object, param, string } from "./request.js";
@@ -196,12 +196,18 @@ export function registerTaskRoutes(
 
   app.get("/api/tasks/:id/runs/:runID/evidence/:evidenceID", async (request) => {
     const task = store.task(param(request));
-    if (task.mode !== "inspect" || !task.repositoryID || !task.baseCommitSha)
-      throw new Error("NOT_FOUND");
+    if (task.mode !== "inspect") throw new Error("NOT_FOUND");
     const receipt = store.completedReceipt(task.id, param(request, "runID"), true);
     const cite = receipt?.citations.find(({ evidenceID }) => evidenceID === param(request, "evidenceID"));
-    if (!cite || cite.commitSha !== task.baseCommitSha) throw new Error("NOT_FOUND");
-    const repository = store.require<Repository>("repository", task.repositoryID);
+    const run = store.get<Run>("run", param(request, "runID"));
+    const source = receipt?.repositorySource ?? receipt?.overviewSource
+      ?? (run?.taskID === task.id ? run.repositorySource : undefined);
+    const repositoryID = source?.repositoryID ?? task.repositoryID;
+    const commit = source?.commitSha ?? task.baseCommitSha;
+    if (!repositoryID || !cite || cite.commitSha !== commit) throw new Error("NOT_FOUND");
+    const scope = receipt?.repositorySource?.readScope ?? run?.repositorySource?.readScope ?? task.readScope ?? ".";
+    if (scope !== "." && cite.path !== scope && !cite.path.startsWith(scope + "/")) throw new Error("NOT_FOUND");
+    const repository = store.require<Repository>("repository", repositoryID);
     const read = await git.readLines(repository, cite.commitSha, cite.path, cite.startLine, cite.endLine);
     if (read.contentDigest !== cite.contentDigest) throw new Error("NOT_FOUND");
     return { ...cite, text: read.text };
@@ -275,7 +281,7 @@ export function registerTaskRoutes(
     const run = await operation(request, taskID, false, async (item) => {
       const task = store.task(taskID);
       if (args.repositorySelection) {
-        if (task.mode !== "inspect" || task.groupID || task.repositoryID || task.baseCommitSha ||
+        if (task.mode !== "inspect" || task.groupID || task.repositoryID || task.baseCommitSha || task.activeRepositorySource ||
             !args.answer || args.sourceOnly || args.reviewDraftRunID || args.resumeQuestionnaire ||
             args.autoClaim || args.mentions || args.mentionRepositoryID)
           throw new Error("INVALID_INPUT");
@@ -308,8 +314,9 @@ export function registerTaskRoutes(
       }
       if (args.sourceOnly) {
         const scope = repoReadPath(args.sourceOnly, true);
-        const parent = task.readScope ?? ".";
-        if (task.mode !== "inspect" || !task.repositoryID || !args.answer || args.resumeQuestionnaire ||
+        const active = !task.groupID && !task.collaboration ? task.activeRepositorySource : undefined;
+        const parent = (active ? active.readScope : task.readScope) ?? ".";
+        if (task.mode !== "inspect" || !(active?.repositoryID ?? task.repositoryID) || !args.answer || args.resumeQuestionnaire ||
             scope === "." || (parent !== "." && scope !== parent && !scope.startsWith(parent + "/")))
           throw new Error("INVALID_INPUT");
         return runtime.start(task, args.answer, item, false, scope);

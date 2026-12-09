@@ -65,10 +65,12 @@ export class Store {
     return item;
   }
 
-  list<T>(kind: string): T[] {
+  list<T>(kind: string, { includeArchived = false } = {}): T[] {
     return this.db
-      .prepare("SELECT data FROM records WHERE kind=? ORDER BY rowid DESC")
-      .all(kind)
+      .prepare(`SELECT data FROM records WHERE kind=?
+        AND (kind != 'repository' OR ? = 1 OR json_extract(data, '$.archivedAt') IS NULL)
+        ORDER BY rowid DESC`)
+      .all(kind, Number(includeArchived))
       .map((row) => JSON.parse(String(row.data)) as T);
   }
 
@@ -140,6 +142,27 @@ export class Store {
       ORDER BY seq DESC LIMIT 3
     `).all(taskID);
     return rows.reverse().map((row) => String(row.message));
+  }
+
+  recentSourceRuns(taskID: string) {
+    const rows = this.db.prepare(`
+      SELECT json_extract(started.data, '$.data.answer') AS answer,
+             json_extract(stopped.data, '$.data.receipt') AS receipt
+      FROM timeline AS stopped
+      JOIN timeline AS started ON started.task = stopped.task
+        AND json_extract(started.data, '$.runID') = json_extract(stopped.data, '$.runID')
+        AND json_extract(started.data, '$.type') = 'run_started'
+      WHERE stopped.task = ? AND json_extract(stopped.data, '$.type') = 'run_stopped'
+        AND json_extract(stopped.data, '$.data.status') = 'completed'
+        AND json_extract(started.data, '$.data.sourceOnly') IS NULL
+        AND (json_type(stopped.data, '$.data.receipt.repositorySource') = 'object'
+          OR json_type(stopped.data, '$.data.receipt.overviewSource') = 'object')
+      ORDER BY stopped.seq DESC LIMIT 24
+    `).all(taskID);
+    return rows.map(({ answer, receipt }) => ({
+      answer: typeof answer === "string" ? answer : undefined,
+      receipt: JSON.parse(String(receipt)) as import("../types.js").Receipt,
+    }));
   }
 
   conversationHistory(taskID: string, runID: string) {

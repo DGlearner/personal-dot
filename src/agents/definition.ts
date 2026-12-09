@@ -12,6 +12,8 @@ export type RunContext = {
   task: Task;
   run: Run;
   answer?: string;
+  sourceOnly?: string;
+  rememberRepositorySource?: (source: NonNullable<Receipt["repositorySource"]>) => void;
   selectedDraftRunID?: string;
   modelAvailable?: boolean;
   runWorkflow?: <T>(name: string, work: (context: {
@@ -61,6 +63,7 @@ export type PreparedDot = {
   executionMode?: "conversation" | "task";
   question?: string;
   describeTools?: boolean;
+  toolsDescriptionIntro?: string;
   policy?: DotExecutionPolicy;
   shouldEnd: () => boolean;
   receipt: (answerText: string) => Receipt;

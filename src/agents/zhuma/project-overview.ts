@@ -5,9 +5,50 @@ import { digest, id } from "../../utils.js";
 export function asksForProjectOverview(question: string, project: string) {
   let text = question.trim().replace(/[\s，。！？?!]/g, "");
   text = text.replace(/^(?:请(?:你)?|能不能|可以|帮我|简单|大致|总体上)+/, "");
-  if (text.toLowerCase().startsWith(project.toLowerCase()))
-    text = "项目" + text.slice(project.length);
-  return /^(?:(?:介绍(?:一下)?|概述|总结(?:一下)?|讲讲|说说)(?:一下)?(?:这个|本|该)?项目(?:的(?:主要功能|核心功能|功能|用途|亮点|整体架构|架构))?|(?:这个|该|本)?项目(?:主要|大概|是)?(?:做什么(?:的)?|用来做什么|解决(?:了)?什么问题|实现(?:了)?(?:一个|哪些|什么|哪些主要|什么主要)(?:什么)?功能|有(?:哪些|什么)(?:功能|亮点|特点)))(?:呢|吗)?$/.test(text);
+  if (text.toLowerCase().startsWith(project.toLowerCase())) {
+    const question = text.slice(project.length).replace(/^(?:这个|本|该)?(?:项目|仓库)/, "");
+    text = "项目" + question;
+  }
+  return /^(?:(?:介绍(?:一下)?|概述|总结(?:一下)?|讲讲|说说)(?:一下)?(?:这个|本|该)?项目(?:的(?:主要功能|核心功能|功能|用途))?|(?:这个|该|本)?项目(?:主要|大概|是)?(?:做什么(?:的)?|干(?:嘛|啥|什么)(?:的)?|用来做什么|解决(?:了)?什么问题|实现(?:了)?(?:一个|哪些|什么|哪些主要|什么主要)(?:什么)?功能|有(?:哪些|什么)功能))(?:呢|吗)?$/.test(text);
+}
+
+export function namedProjectOverviews(question: string, repositories: Repository[]) {
+  const exact = repositories.filter(({ name }) => {
+    if (!name.trim()) return false;
+    return question.toLowerCase().includes(name.toLowerCase()) && asksForProjectOverview(question, name);
+  });
+  if (exact.length) return exact;
+  return repositories.filter(({ name }) => {
+    const alias = name.split(/[-_]/, 1)[0]!;
+    if (alias.length < 3 || alias === name || !question.toLowerCase().includes(alias.toLowerCase()))
+      return false;
+    return asksForProjectOverview(question, alias);
+  });
+}
+
+export function namedRepositories(question: string, repositories: Repository[]) {
+  const questionText = question.normalize("NFKC").toLowerCase();
+  const locations = repositories.filter(({ path, sourceURL }) =>
+    [path, sourceURL].some((location) => location && questionText.replaceAll("\\", "/")
+      .includes(location.normalize("NFKC").toLowerCase().replaceAll("\\", "/"))));
+  if (locations.length) return locations;
+  const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const matches = (name: string) => new RegExp(
+    "(?:^|[^a-z0-9_.-])" + escape(name) + "(?=$|[^a-z0-9_.-])", "iu",
+  ).test(questionText);
+  const exact = repositories.filter(({ name }) => name.trim() && matches(name.normalize("NFKC").toLowerCase()));
+  if (exact.length) return exact;
+  return repositories.filter(({ name }) => {
+    const alias = name.normalize("NFKC").toLowerCase().split(/[-_]/, 1)[0]!;
+    if (alias.length < 3 || alias === name.toLowerCase()) return false;
+    const beforeProjectContext = new RegExp(
+      "(?:^|[^a-z0-9_.-])" + escape(alias) + "\\s*(?:的|这个|该|项目|仓库|里|中|用|是|有)", "iu",
+    ).test(questionText);
+    const afterLookupRequest = new RegExp(
+      "(?:分析|查看|查证|解读|介绍|梳理)\\s*" + escape(alias) + "(?=$|[^a-z0-9_.-])", "iu",
+    ).test(questionText);
+    return beforeProjectContext || afterLookupRequest;
+  });
 }
 
 export async function readProjectOverview(

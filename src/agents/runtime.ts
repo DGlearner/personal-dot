@@ -217,9 +217,10 @@ export class DotRuntime {
           receipt = dot.enrichCompletedReceipt(this.store, task, receipt);
         const savedTask = this.store.task(task.id);
         const title = savedTask.title ?? summarizeTitle(savedTask.prompt);
+        const repositorySource = receipt.repositorySource ?? prepared?.repositorySource ?? run.repositorySource;
         this.store.saveTask({ ...savedTask, title, status, receipt,
           evidenceHandoff: verifiedHandoff ?? savedTask.evidenceHandoff });
-        this.store.put("run", { ...run, status, reason, usage });
+        this.store.put("run", { ...run, status, reason, usage, repositorySource });
         event("run_stopped", { status, reason, receipt, usage });
       });
     };
@@ -351,10 +352,21 @@ export class DotRuntime {
         };
       }
       const execution = await (selfIntroduction ? dots.chat : dot).prepare({
-        task: verifiedHandoff ? { ...task, evidenceHandoff: verifiedHandoff }
-          : sourceOnly ? { ...task, readScope: sourceOnly } : task,
+        task: verifiedHandoff ? { ...task, evidenceHandoff: verifiedHandoff } : task,
         run,
         answer,
+        sourceOnly,
+        rememberRepositorySource: task.mode === "inspect" && !task.groupID && !task.collaboration && !sourceOnly
+          ? (source) => {
+            signal.throwIfAborted();
+            this.store.transaction(() => {
+              const current = this.store.task(task.id);
+              this.store.saveTask({ ...current, activeRepositorySource: source });
+              this.store.put("run", { ...run, status: current.status, repositorySource: source });
+            });
+            run.repositorySource = source;
+          }
+          : undefined,
         selectedDraftRunID: reviewDraftRunID,
         modelAvailable: live,
         runWorkflow: async (name, work, limits = budget) => {
@@ -367,6 +379,7 @@ export class DotRuntime {
                 usage.totalTokens + (reserve?.tokens ?? 0) < limits.tokens });
           } finally { clearTimeout(timer); }
         },
+        step: (_name, work) => work(),
         requestModel: live ? async (context, options) => {
           signal.throwIfAborted();
           const estimatedInput = estimateContext(context.messages);
@@ -419,7 +432,8 @@ export class DotRuntime {
       const canConsult = !independentReply && !task.collaboration && group?.memberIDs.includes(memberID) && group.memberIDs.length > 1;
       const consultation = group && canConsult ? consultGroup(group) : undefined;
       const sharedTools = [
-        ...(sourceOnly || policy?.useMemory === false ? [] : [searchMemory(this.store, task)]),
+        ...(sourceOnly || policy?.useMemory === false ? [] : [searchMemory(this.store,
+          execution.repositorySource ? { ...task, repositoryID: execution.repositorySource.repositoryID } : task)]),
         askUser((question) => { pending = question; }),
         ...(consultation ? [consultation] : []),
       ];
@@ -447,8 +461,9 @@ export class DotRuntime {
         const names = tools.map(({ name }) => "- \x60" + name + "\x60");
         return finish("completed", {
           runID: run.id,
-          conclusion: "当前这轮复盘对话挂载了 " + names.length + " 个工具。\n\n" + names.join("\n"),
+          conclusion: (execution.toolsDescriptionIntro ?? "当前这轮复盘对话挂载了 ") + names.length + " 个工具。\n\n" + names.join("\n"),
           citations: [], gaps: [],
+          repositorySource: execution.repositorySource,
         });
       }
       const loop = new Agent({
@@ -611,7 +626,7 @@ export class DotRuntime {
           ((policy?.useLatestQuestion || directConversation || (task.mode !== "edit" && task.status === "completed"))
             ? question : task.prompt),
         ...(session.authorized ? { userSuppliedSessionNotes: session.notes } : {}),
-        commit: task.baseCommitSha,
+        commit: execution.repositorySource?.commitSha ?? task.baseCommitSha,
         ...(task.mode === "edit" ? { allowedPaths: task.allowedPaths } : {}),
         ...(!policy?.useLatestQuestion && task.status !== "completed" && !directConversation ? { answer } : {}),
         ...(task.mode === "edit" ? {
@@ -628,7 +643,7 @@ export class DotRuntime {
         !commit && currentQuestion === question &&
         Object.values(contextFields).every(value => value === undefined);
       await loop.prompt(plainReview ? currentQuestion : JSON.stringify(sourceOnly
-        ? { question: answer, commit: task.baseCommitSha, readScope: sourceOnly }
+        ? { question: answer, commit: execution.repositorySource?.commitSha ?? task.baseCommitSha, readScope: sourceOnly }
         : promptData));
       signal.throwIfAborted();
       if (failure === "BUDGET_EXHAUSTED" && policy?.saveAfterBudget && execution.shouldEnd())

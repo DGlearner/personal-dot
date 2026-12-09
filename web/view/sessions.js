@@ -35,7 +35,7 @@ export function dot(id) {
     : getDot(id)?.name ?? "Dot";
   $("show-history").hidden = browsingGroups;
   const task = state.task;
-  $("code-fields").hidden = Boolean(task?.repositoryID || task?.groupID) || id !== "zhuma";
+  $("code-fields").hidden = Boolean(task?.repositoryID || task?.activeRepositorySource || task?.groupID) || id !== "zhuma";
   $("prompt").required = !group;
   $("read-scope").parentElement.hidden = !!task || id !== "zhuma";
   const recipientName = getDot(id)?.name ?? "Dot";
@@ -114,7 +114,7 @@ export function renderSessionHeading() {
   name.title = title;
   $("session-status").hidden = !state.task;
   $("show-task-actions").hidden = state.groupDirectory || (!state.task && state.dot !== "zhuma");
-  const canSelectRepository = state.dot === "zhuma" && !state.task?.repositoryID && !state.task?.groupID;
+  const canSelectRepository = state.dot === "zhuma" && !state.task?.repositoryID && !state.task?.activeRepositorySource && !state.task?.groupID;
   $("show-task-actions").textContent = canSelectRepository ? "任务配置" : state.dot === "zhuma" ? "项目" : "任务操作";
   $("task-configuration").hidden = !canSelectRepository;
   $("eyebrow").hidden = !!stats;

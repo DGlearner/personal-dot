@@ -14,6 +14,7 @@ export type CustomDot = { id: string; name: string; role: string };
 export type DotSettings = { id: string; name: string; modelID: string | null };
 export type ChatGroup = { id: string; name: string; goal: string; memberIDs: string[] };
 export type Repository = {
+  archivedAt?: string;
   id: string;
   name: string;
   path: string;
@@ -45,6 +46,7 @@ export type Task = {
   collaboration?: { rootTaskID: string; requestID: string; from: string; previousAnswer?: string };
   repositoryID: string | null;
   baseCommitSha: string | null;
+  activeRepositorySource?: Receipt["repositorySource"];
   allowedPaths: string[];
   readScope?: string;
   worktreePath: string | null;
@@ -95,6 +97,7 @@ export type Receipt = {
   citations: Citation[];
   claims?: EvidenceClaim[];
   evidenceSource?: { taskID: string; runID: string };
+  overviewSource?: { repositoryID: string; commitSha: string };
   repositorySource?: { repositoryID: string; commitSha: string; readScope?: string };
   gaps: string[];
   diffDigest?: string;
@@ -243,6 +246,7 @@ export type Run = {
   reason?: string;
   createdAt: string;
   usage?: RunUsage;
+  repositorySource?: Receipt["repositorySource"];
 };
 export type Memory = {
   id: string;
