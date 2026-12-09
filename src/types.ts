@@ -141,6 +141,16 @@ export type ResumeMemory = {
   draft: ResumeDraft;
   citations: Citation[];
   evidenceSource?: Receipt["evidenceSource"];
+  original?: {
+    draft: ResumeDraft;
+    content: string;
+    citations: Citation[];
+    evidenceSource?: Receipt["evidenceSource"];
+  };
+  verification?: {
+    status: "original" | "needs_review" | "partially_edited";
+    highlights?: { index: number; status: "original" | "needs_review"; evidenceIDs: string[] }[];
+  };
 };
 export type InterviewSegment = {
   kind: "question" | "answer" | "follow_up" | "feedback" | "other";

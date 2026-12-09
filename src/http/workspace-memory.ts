@@ -4,6 +4,7 @@ import type { Store } from "../infra/db.js";
 import type { ProjectMemory, Repository, ResumeMemory, ReviewMemory } from "../types.js";
 import { saveReviewMemory } from "../agents/interview-review/memory.js";
 import { withInterviewReviewFormat } from "../agents/interview-review/format-review.js";
+import { editResumeMemory, resumeMemoryWithVerification } from "../agents/resume/memory.js";
 import { now } from "../utils.js";
 import type { OperationHandler } from "./operation.js";
 import { input, object, param, string } from "./request.js";
@@ -25,13 +26,17 @@ export function registerWorkspaceMemoryRoutes(
   store: Store,
   operation: OperationHandler,
 ) {
-  app.get("/api/workspace-memory/resume", async () => ({
-    saved: store.list<ResumeMemory>("workspace_resume"),
-  }));
+  app.get("/api/workspace-memory/resume", async (_request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    return {
+      saved: store.list<ResumeMemory>("workspace_resume").map(resumeMemoryWithVerification),
+    };
+  });
 
-  app.get("/api/workspace-memory/resume/:id", async (request) => ({
-    saved: store.get<ResumeMemory>("workspace_resume", param(request)) ?? null,
-  }));
+  app.get("/api/workspace-memory/resume/:id", async (request) => {
+    const saved = store.get<ResumeMemory>("workspace_resume", param(request));
+    return { saved: saved ? resumeMemoryWithVerification(saved) : null };
+  });
 
   app.post("/api/workspace-memory/resume/:id", async (request) => {
     const { taskID, title, resumeDate, content } = input(request, object({
@@ -45,23 +50,34 @@ export function registerWorkspaceMemoryRoutes(
       const task = store.task(taskID);
       const receipt = task.mode === "resume" ? store.completedReceipt(taskID, runID) : undefined;
       if (!receipt?.resume) throw new Error("NOT_FOUND");
-      return store.get<ResumeMemory>("workspace_resume", runID) ??
-        store.put<ResumeMemory>("workspace_resume", {
+      const saved = store.get<ResumeMemory>("workspace_resume", runID);
+      if (saved) return resumeMemoryWithVerification(saved);
+      return store.put<ResumeMemory>("workspace_resume", resumeMemoryWithVerification({
           id: runID, taskID, title: title.trim(), savedAt: now(), draft: receipt.resume,
           resumeDate, content: content?.trim(),
           citations: receipt.citations, evidenceSource: receipt.evidenceSource,
-        });
+        }));
     });
   });
 
   app.post("/api/workspace-memory/resume/:id/edit", async (request) => {
-    const { title, resumeDate, content } = input(request, object(resumeEditor));
+    const { title, resumeDate, content, highlightEdits } = input(request, object({
+      title: resumeEditor.title,
+      resumeDate: resumeEditor.resumeDate,
+      content: Type.Optional(resumeEditor.content),
+      highlightEdits: Type.Optional(Type.Array(object({
+        index: Type.Integer({ minimum: 0, maximum: 3 }),
+        text: string(500),
+      }), { minItems: 1, maxItems: 4 })),
+    }));
     validateResumeDate(resumeDate);
+    if (content !== undefined && highlightEdits !== undefined) throw new Error("INVALID_INPUT");
     const runID = param(request);
     return operation(request, "workspace_resume/" + runID, false, () => {
       const saved = store.require<ResumeMemory>("workspace_resume", runID);
       return store.put<ResumeMemory>("workspace_resume", {
-        ...saved, title: title.trim(), resumeDate, content: content.trim(), updatedAt: now(),
+        ...editResumeMemory(saved, { content, highlightEdits }),
+        title: title.trim(), resumeDate, updatedAt: now(),
       });
     });
   });

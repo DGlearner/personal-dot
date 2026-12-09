@@ -1139,6 +1139,12 @@ dialog.create-dialog {
 .dialog-actions { display: flex; justify-content: end; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
 #dialog-submit { background: var(--yellow); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.memory-detail-card .resume-verification {
+  padding: 6px 9px;
+  border-inline-start: 3px solid var(--resume-accent);
+  background: #ffe4df;
+  color: var(--ink);
+}
 #error {
   position: fixed;
   z-index: 10;

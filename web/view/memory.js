@@ -15,6 +15,12 @@ const workspaceKinds = {
   resume: "简历草稿",
 };
 
+function resumeVerificationLabel(entry) {
+  if (entry.verification?.status === "needs_review") return "正文待核验";
+  if (entry.verification?.status === "partially_edited") return "部分亮点待核验";
+  return "";
+}
+
 function workspaceEntries(dotID, data) {
   if (dotID === "resume") return data.saved.map((entry) => ({
     ...entry, kind: "resume", preview: resumeDateFor(entry) + " · " + entry.draft.target,
@@ -271,6 +277,8 @@ export async function openWorkspaceMemory(dotID = state.dot, { selectedID, filte
       row.setAttribute("aria-pressed", String(entry === selected));
       if (entry.kind !== "saved") row.append(memoryBadge(entry.kind));
       row.append(element("strong", entry.title));
+      const verification = resumeVerificationLabel(entry);
+      if (verification) row.append(element("span", verification, "workspace-meta"));
       if (entry.kind === "saved") {
         const saved = element("time", "收录时间 " + memoryDate(entry.savedAt), "workspace-meta");
         saved.dateTime = entry.savedAt;
@@ -311,6 +319,11 @@ export async function openWorkspaceMemory(dotID = state.dot, { selectedID, filte
       });
     } else if (dotID === "resume") {
       panel.append(element("p", "简历日期　" + resumeDateFor(selected), "workspace-meta"));
+      const verification = resumeVerificationLabel(selected);
+      if (verification) {
+        const notice = element("p", verification + " · 改写内容尚未与原证据重新核对。", "workspace-meta resume-verification");
+        panel.append(notice);
+      }
       appendResumeText(panel, selected.draft, selected.content);
       panel.append(
         button("编辑条目", () => openResumeSave(selected, selected, async () => {

@@ -307,3 +307,100 @@ test("project conversation and writing advice leave resume tools off until a dra
     store.close();
   }
 });
+
+test("saved resume revisions keep original evidence attached to the original text", async () => {
+  const store = new Store(":memory:");
+  const citation = (evidenceID: string) => ({ evidenceID, path: "app.ts", startLine: 1, endLine: 2,
+    commitSha: "a".repeat(40), contentDigest: evidenceID });
+  const fixture = fixtureModel({ mode: "resume", dotID: "resume" } as Task);
+  const originalContribution = "参与工单检索与分页实现";
+  const originalHighlights = [
+    { title: "查询", text: "参与工单检索实现", contributionQuote: originalContribution, evidenceIDs: ["search"] },
+    { title: "分页", text: "参与分页实现", contributionQuote: originalContribution, evidenceIDs: ["pagination"] },
+  ];
+  const app = createApp({ store, git: new GitWorkspace(), model: {
+    ...fixture,
+    streamFn(model) {
+      const stream = createAssistantMessageEventStream();
+      stream.push({ type: "done", reason: "toolUse", message: {
+        role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+        stopReason: "toolUse", usage: {
+          input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        content: [{ type: "toolCall", id: "save", name: "record_resume",
+          arguments: { overview: "工单协作", highlights: originalHighlights } }],
+      } });
+      return stream;
+    },
+  } });
+  const headers = { host: "localhost", "content-type": "application/json" };
+  const post = (url: string, payload: object) => app.inject({
+    method: "POST", url, payload, headers: { ...headers, "idempotency-key": randomUUID() },
+  });
+  const get = (url: string) => app.inject({ url, headers }).then((response) => response.json());
+  const date = "2026-12-09";
+  try {
+    const initial = await post("/api/tasks", { mode: "resume", prompt: "生成项目经历", resumeInput: {
+      projectName: "工单", target: "后端", contribution: originalContribution,
+    } });
+    assert.equal(initial.statusCode, 200, initial.body);
+    const task = initial.json() as Task;
+    const refs = [citation("search"), citation("pagination")];
+    store.saveTask({ ...task, evidenceHandoff: {
+      sourceTaskID: "code-source", sourceRunID: "code-run", claims: [], citations: refs,
+    } });
+    const started = await post("/api/tasks/" + task.id + "/runs", {});
+    assert.equal(started.statusCode, 202, started.body);
+    const runID = started.json().id;
+    for (let i = 0; i < 100 && ["planning", "executing"].includes(store.task(task.id).status); i++) await delay(20);
+    assert.equal(store.task(task.id).receipt?.resume?.highlights.length, 2);
+    const path = "/api/workspace-memory/resume/" + runID;
+    const archived = await post(path, { taskID: task.id, title: "初稿", resumeDate: date });
+    assert.equal(archived.statusCode, 200, archived.body);
+    const first = archived.json();
+    assert.equal(first.verification.status, "original");
+    assert.deepEqual(first.citations, refs);
+    const original = first.original;
+    const titleOnly = await post(path + "/edit", { title: "新标题", resumeDate: date, content: original.content });
+    assert.equal(titleOnly.statusCode, 200, titleOnly.body);
+    assert.equal(titleOnly.json().verification.status, "original");
+    assert.deepEqual(titleOnly.json().citations, refs);
+
+    const perItem = await post(path + "/edit", { title: "逐条编辑", resumeDate: date,
+      highlightEdits: [{ index: 0, text: "主导工单检索且提升40%" }],
+    });
+    assert.equal(perItem.statusCode, 200, perItem.body);
+    const partial = perItem.json();
+    assert.equal(partial.verification.status, "partially_edited");
+    assert.deepEqual(partial.verification.highlights.map(({ status }: { status: string }) => status), ["needs_review", "original"]);
+    assert.deepEqual(partial.citations, [refs[1]]);
+    assert.deepEqual(partial.original, original);
+    const restored = await post(path + "/edit", { title: "恢复原亮点", resumeDate: date,
+      highlightEdits: [{ index: 0, text: "参与工单检索实现" }],
+    });
+    assert.equal(restored.json().verification.status, "original");
+
+    const altered = original.content.replace("参与工单检索实现", "主导工单检索且提升40%");
+    const edited = await post(path + "/edit", { title: "全文编辑", resumeDate: date, content: altered });
+    assert.equal(edited.statusCode, 200, edited.body);
+    const reopened = (await get(path)).saved;
+    assert.equal(reopened.content, altered);
+    assert.equal(reopened.verification.status, "needs_review");
+    assert.deepEqual(reopened.citations, []);
+    assert.equal(reopened.evidenceSource, undefined);
+    assert.ok(reopened.draft.highlights.every(({ evidenceIDs }: { evidenceIDs: string[] }) => !evidenceIDs.length));
+    assert.deepEqual(reopened.original, original);
+    assert.deepEqual((await get("/api/workspace-memory/resume")).saved, [reopened]);
+
+    const { verification: _verification, original: _original, ...legacy } = first;
+    store.put("workspace_resume", { ...legacy, content: altered });
+    const legacyReopened = (await get(path)).saved;
+    assert.equal(legacyReopened.verification.status, "needs_review");
+    assert.deepEqual(legacyReopened.citations, []);
+    assert.deepEqual(legacyReopened.original.citations, refs);
+  } finally {
+    await app.close();
+    store.close();
+  }
+});
