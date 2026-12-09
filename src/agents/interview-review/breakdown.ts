@@ -166,7 +166,7 @@ export function appendInterviewReview(original: InterviewReview, addition: Inter
   const priorSource = original.breakdown?.sourceText;
   const addedSource = addition.breakdown?.sourceText ?? "";
   const prefixMarkdown = original.breakdown?.prefixMarkdown ??
-    (priorSource ? undefined : original.summaryMarkdown);
+    (!priorSource && !original.breakdown?.groups?.length ? original.summaryMarkdown : undefined);
   const joinedPrefix = priorSource ? priorSource + "\n\n" : "";
   const offset = prefixMarkdown ? lastReviewGroupNumber(prefixMarkdown) : 0;
   const addedSegments = (addition.segments ?? []).map((segment) => ({
@@ -174,7 +174,7 @@ export function appendInterviewReview(original: InterviewReview, addition: Inter
     start: segment.start === undefined ? undefined : segment.start + joinedPrefix.length,
     end: segment.end === undefined ? undefined : segment.end + joinedPrefix.length,
   }));
-  const segments = [...(priorSource ? priorSegments : []), ...addedSegments];
+  const segments = [...priorSegments, ...addedSegments];
   const groups = groupInterviewSegments(segments, offset);
   const last = groups.at(-1)?.number ?? offset;
   const mode = original.breakdown && original.breakdown.mode !== "model"
@@ -225,7 +225,8 @@ export async function breakDownInterview(
   sourceText: string, provider: PiModel | undefined, signal: AbortSignal,
   usage: RunUsage, contextLimit: number, report: ReportProgress,
   revision?: { instruction: string; previousContext: string; nextContext: string;
-    continuation?: boolean; previousQuestion?: InterviewSegment },
+    continuation?: boolean; wholeReview?: boolean; previousQuestion?: InterviewSegment },
+  tracing?: import("../definition.js").WorkflowToolTracing,
   canRequest: CanRequest = (reserve) => usage.requests + (reserve?.requests ?? 0) < 16 &&
     usage.totalTokens + (reserve?.tokens ?? 0) < 24_000,
 ) {
@@ -280,10 +281,12 @@ export async function breakDownInterview(
             model: provider.model,
             systemPrompt: instructions + (revision?.continuation
               ? "\n这是同一场面试的续段。开头若是上一问的回答或追问，保留 answer 或 follow_up 类型。只引用本段原文。"
+              : revision?.wholeReview
+              ? "\n这是整场面经的重新整理。revisionInstruction 提供用户已确认的提纲与要求。以编号提纲为准处理本段原文，同一问题保留一次，保留有原文支持的独立追问，不编造细节。"
               : revision
               ? "\n这次是指定问题组的修订。遵循 revisionInstruction，重新识别本段的主问题、追问和回答。仍需核对原文。"
               : ""),
-            tools: [record],
+            tools: [tracing?.tool(record) ?? record],
           },
           toolExecution: "sequential",
           beforeToolCall: async () => {

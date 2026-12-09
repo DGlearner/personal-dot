@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { Type } from "typebox";
 import type { DotRuntime } from "../agents/runtime.js";
+import { interviewRevisionNumber } from "../agents/interview-review/breakdown.js";
 import type { Store } from "../infra/db.js";
 import { repoPath, repoReadPath, type GitWorkspace } from "../infra/git.js";
 import type { ChatGroup, CustomDot, Repository, Task } from "../types.js";
@@ -297,10 +298,12 @@ export function registerTaskRoutes(
           { members: args.mentions ?? [], repository, autoClaim: args.autoClaim });
       }
       if (args.reviewDraftRunID) {
-        if (task.mode !== "review" || args.answer !== "补充面经" || args.sourceOnly || args.resumeQuestionnaire)
+        if (task.mode !== "review" || !args.answer || args.sourceOnly || args.resumeQuestionnaire ||
+            (args.answer !== "补充面经" && interviewRevisionNumber(args.answer) === undefined))
           throw new Error("INVALID_INPUT");
         if (!store.currentReviewDrafts(taskID).some(({ id }) => id === args.reviewDraftRunID))
-          throw new Error("NOT_FOUND");
+          throw new Error(store.reviewCandidates(taskID).some(({ id }) => id === args.reviewDraftRunID)
+            ? "REVIEW_DRAFT_STALE" : "NOT_FOUND");
         return runtime.start(task, args.answer, item, false, undefined, args.reviewDraftRunID);
       }
       if (args.sourceOnly) {

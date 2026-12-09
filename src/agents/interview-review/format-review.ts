@@ -8,7 +8,7 @@ function inline(text: string) {
 
 const digits = "零一二三四五六七八九";
 
-function groupOrdinal(number: number): string {
+export function groupOrdinal(number: number): string {
   if (number < 10) return digits[number]!;
   if (number < 100) {
     const tens = Math.floor(number / 10);

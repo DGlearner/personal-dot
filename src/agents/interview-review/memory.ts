@@ -1,10 +1,20 @@
 import type { Store } from "../../infra/db.js";
 import type { InterviewReview, ReviewCandidate, ReviewMemory } from "../../types.js";
-import { now } from "../../utils.js";
+import { digest, now } from "../../utils.js";
 import { withInterviewReviewFormat } from "./format-review.js";
 
 export const isReviewConfirmation = (text: string) =>
   /^(?:确认|(?:确认|可以(?:执行)?)?\s*(?:保存|收录|落盘)(?:(?:这份)?面经)?(?:了|吧)?|就按这个标题写)[。！!]*$/.test(text.trim());
+
+export function reviewSaveNeedsTitle(text: string) {
+  return /^(?:(?:请|帮我|先)\s*){0,3}(?:保存|收录|落盘)\s*(?:这(?:一)?部分(?:内容)?|这份(?:面经|复盘)?|面经|前半部分)(?:[，,]\s*(?:我)?(?:再|之后|稍后)(?:给你|发你|贴)(?:后半部分|剩余内容)(?:的)?)?[。！!]*$/.test(text.trim());
+}
+
+export function reviewTitleReply(text: string) {
+  const title = text.trim().replace(/^[「『“"](.+)[」』”"]$/, "$1").trim();
+  if (title && title.length <= 160 && !/[\r\n？?。！!；;]/.test(title) &&
+      !/^(?:不[用要]|取消|算了|先不|暂不|别|为什么|怎么|如何|继续|(?:确认|可以|好|工具|再看看)$)/.test(title)) return title;
+}
 
 export function recoverInterviewDraft(
   taskID: string, replies: Array<{ id: string; reviewedAt: string; conclusion: string }>,
@@ -29,6 +39,11 @@ export function recoverInterviewDraft(
 }
 
 export function namedReviewSave(text: string) {
+  const direct = text.trim().match(/^(?:(?:请|帮我|先|确认[，,])\s*){0,3}(?:(?:将|把)?(?:这份面经)?(?:保存|收录|落盘)为[：:\s]*|(?:保存|收录|落盘)(?:这份(?:面经|复盘)?|面经)?[，,]\s*(?:标题|名称|名字)[：:]\s*)([^\r\n]+)$/);
+  if (direct) {
+    const title = reviewTitleReply(direct[1]!);
+    if (title) return { title, count: undefined };
+  }
   if (!/(?:帮我|请|把|直接)(?:[^\r\n]{0,50})(?:保存|收录|落盘)/.test(text)) return;
   const match = text.match(/(?:标题|名字|名称)(?:就)?(?:写成|改为|设为|用|为|叫)[：:\s]*[「“"]([^」”"\r\n]{1,160})[」”"]/);
   const title = match?.[1]?.trim();
@@ -37,7 +52,13 @@ export function namedReviewSave(text: string) {
   return { title, count: count ? groupNumber(count) : undefined };
 }
 
-function groupNumber(value: string) {
+export function suggestedReviewTitle(conclusion: string) {
+  const invitation = conclusion.trim().split(/\r?\n\s*\r?\n/).at(-1) ?? "";
+  const command = invitation.match(/回复\s*[「“"]((?:保存|收录|落盘)[^」”"\r\n]+)[」”"]/)?.[1];
+  return command ? namedReviewSave(command)?.title : undefined;
+}
+
+export function groupNumber(value: string) {
   if (/^\d+$/.test(value)) return Number(value);
   const digits = "零一二三四五六七八九";
   const tens = value.indexOf("十");
@@ -62,7 +83,10 @@ export function collectNamedReviewDraft(
   let sections: ReturnType<typeof numberedSections> = [];
   let latest: typeof replies[number] | undefined;
   for (const reply of replies) {
-    const text = reply.conclusion.split(/^\s*---\s*$/m)
+    const normalized = reply.conclusion
+      .replace(/^[ \t]*\*\*([一二三四五六七八九十\d]+[、.．][^\r\n]+?)\*\*[ \t]*$/gm, "### $1")
+      .replace(/^[ \t]*确认无误后回复[ \t]*[「“"](?:保存|收录|落盘)[^\r\n]*$/gm, "");
+    const text = normalized.split(/^\s*---\s*$/m)
       .filter((part) => /^#{2,3} +[一二三四五六七八九十\d]+[、.．]/m.test(part))
       .join("\n");
     const part = numberedSections(text).filter(({ markdown }) => /^\*{0,2}Q(?:[：:（(])/m.test(markdown));
@@ -93,7 +117,25 @@ export function collectNamedReviewDraft(
 }
 
 export function lastReviewGroupNumber(markdown: string) {
-  return numberedSections(markdown).at(-1)?.number ?? 0;
+  return numberedSections(markdown).at(-1)?.number ??
+    Number([...markdown.matchAll(/^## Q(\d+)[：: \t]+/gm)].at(-1)?.[1] ?? 0);
+}
+
+type ContinuationReview = InterviewReview & {
+  continuation?: { memoryID: string; baseDigest: string };
+};
+
+export function continueSavedReview(review: InterviewReview, saved: ReviewMemory): ContinuationReview {
+  return { ...review, continuation: { memoryID: saved.id, baseDigest: digest(saved.review) } };
+}
+
+export function appliedReviewContinuation(store: Store, runID: string) {
+  const applied = store.get<{ memoryID: string }>("workspace_review_continuation", runID);
+  return applied ? store.get<ReviewMemory>("workspace_review", applied.memoryID) : undefined;
+}
+
+export function reviewContinuationTarget(review: InterviewReview) {
+  return (review as ContinuationReview).continuation;
 }
 
 export function reviewDraftKey(candidate: Pick<ReviewCandidate, "taskID" | "review">) {
@@ -137,19 +179,41 @@ export function saveReviewMemory(
   store: Store, candidate: ReviewCandidate, title: string,
   metadata: { interviewDate?: string; notes?: string } = {},
 ) {
-  const existing = store.get<ReviewMemory>("workspace_review", candidate.id);
+  const existing = store.get<ReviewMemory>("workspace_review", candidate.id) ?? appliedReviewContinuation(store, candidate.id);
   if (existing) return existing;
+  if (store.get("workspace_review_dismissed", candidate.id) ||
+      (candidate.review.breakdown && store.reviewCandidates(candidate.taskID).some(({ id }) => id === candidate.id) &&
+        !store.currentReviewDrafts(candidate.taskID).some(({ id }) => id === candidate.id)))
+    throw new Error("REVIEW_DRAFT_STALE");
   const review = withInterviewReviewFormat(candidate.review);
   const breakdown = review.breakdown && {
     mode: review.breakdown.mode, groups: review.breakdown.groups, revisedFrom: review.breakdown.revisedFrom,
     prefixMarkdown: review.breakdown.prefixMarkdown,
   };
-  return store.put<ReviewMemory>("workspace_review", {
+  const record: ReviewMemory = {
     ...candidate, title, ...metadata, savedAt: now(),
     review: {
       draftID: review.draftID, quote: "", feedback: review.feedback, practice: review.practice, breakdown,
       summaryMarkdown: review.summaryMarkdown,
       segments: review.segments?.map(({ kind, analysis, topic, assessment }) => ({ kind, quote: "", analysis, topic, assessment })),
     },
-  });
+  };
+  const continuation = reviewContinuationTarget(candidate.review);
+  if (!continuation) return store.put<ReviewMemory>("workspace_review", record);
+  const saveContinuation = () => {
+    const applied = appliedReviewContinuation(store, candidate.id);
+    if (applied) return applied;
+    const original = store.require<ReviewMemory>("workspace_review", continuation.memoryID);
+    if (digest(original.review) !== continuation.baseDigest) throw new Error("REVIEW_CONFLICT");
+    const saved = store.put<ReviewMemory>("workspace_review", {
+      ...original,
+      reviewedAt: record.reviewedAt,
+      savedAt: record.savedAt,
+      review: { ...record.review, draftID: original.review.draftID },
+    });
+    store.put("workspace_review_continuation", { id: candidate.id, memoryID: saved.id });
+    store.put("workspace_review_dismissed", { id: candidate.id, dismissedAt: record.savedAt });
+    return saved;
+  };
+  return store.db.isTransaction ? saveContinuation() : store.transaction(saveContinuation);
 }

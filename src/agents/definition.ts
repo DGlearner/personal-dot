@@ -6,6 +6,8 @@ import type { TestRunner } from "../infra/sandbox.js";
 import type { Receipt, Run, RunUsage, Task, TaskStatus } from "../types.js";
 import type { PiModel } from "../infra/model.js";
 
+export type WorkflowToolTracing = { tool: (tool: AgentTool<any>) => AgentTool<any> };
+
 export type RunContext = {
   task: Task;
   run: Run;
@@ -18,6 +20,7 @@ export type RunContext = {
     usage: RunUsage;
     contextLimit: number;
     canRequest: (reserve?: { requests: number; tokens: number }) => boolean;
+    tracing?: WorkflowToolTracing;
   }) => Promise<T>, limits?: { requests: number; tokens: number }) => Promise<T>;
   requestModel?: (context: TranscriptContext, options: { phase: string; timeoutMs: number; maxTokens: number }) => Promise<AssistantMessage>;
   step?: <T>(name: string, work: () => Promise<T>) => Promise<T>;

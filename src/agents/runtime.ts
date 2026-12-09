@@ -621,7 +621,13 @@ export class DotRuntime {
         } : { previousGaps: policy?.carryPreviousGaps === false || task.status === "completed" ? undefined : task.receipt?.gaps }),
         handoff: execution.handoff,
       };
-      await loop.prompt(JSON.stringify(sourceOnly
+      // Plain conversation history is restored as user text. Send the same
+      // representation on the original turn so follow-ups can reuse its prefix.
+      const { question: currentQuestion, commit, ...contextFields } = promptData;
+      const plainReview = task.mode === "review" && directConversation && !task.groupID && !sourceOnly &&
+        !commit && currentQuestion === question &&
+        Object.values(contextFields).every(value => value === undefined);
+      await loop.prompt(plainReview ? currentQuestion : JSON.stringify(sourceOnly
         ? { question: answer, commit: task.baseCommitSha, readScope: sourceOnly }
         : promptData));
       signal.throwIfAborted();

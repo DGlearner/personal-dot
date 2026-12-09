@@ -151,6 +151,34 @@ function renderReviewDetail(panel, entry, { onSaved, onDismissed, onRenamed }) {
   }
   actions.append(button("修改标题", () => editReviewTitle(entry, onRenamed), "memory-button"));
   if (entry.kind === "candidate") {
+    const groups = entry.review.breakdown?.groups ?? [];
+    if (groups.length) actions.append(button("修订问题组", () => {
+      const form = element("div", undefined, "resume-editor");
+      const group = element("select");
+      group.append(...groups.map(({ number }) => new Option("第 " + number + " 组", String(number))));
+      const instruction = element("textarea");
+      instruction.required = true;
+      instruction.maxLength = 1000;
+      instruction.rows = 4;
+      const groupLabel = element("label", "问题组");
+      const instructionLabel = element("label", "修改要求");
+      groupLabel.append(group);
+      instructionLabel.append(instruction);
+      form.append(element("strong", entry.title), groupLabel, instructionLabel);
+      showDialog("修订面经草稿", form, async () => {
+        const text = instruction.value.trim();
+        if (!text) {
+          instruction.focus();
+          throw new Error("请输入修改要求。");
+        }
+        await api("/api/tasks/" + entry.taskID + "/runs", {
+          answer: "修改第 " + group.value + " 组：" + text,
+          reviewDraftRunID: entry.id,
+        });
+        await openTask(entry.taskID);
+      }, "提交修订");
+      instruction.focus();
+    }, "memory-button"));
     actions.append(button("继续补充", async () => {
       await api("/api/tasks/" + entry.taskID + "/runs", { answer: "补充面经", reviewDraftRunID: entry.id });
       await openTask(entry.taskID);

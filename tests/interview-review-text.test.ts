@@ -36,7 +36,12 @@ test("review chat keeps conversation context when switching between ordinary que
   const store = new Store(":memory:");
   const fixture = fixtureModel({ dotID: "review", mode: "review", prompt: "" } as Parameters<typeof fixtureModel>[0]);
   const questionsSeen: string[] = [];
+  let previousQuestionText: string | undefined;
+  let restoredQuestionText: string | undefined;
   const transcript = "面试官：如何处理缓存击穿？候选人：用互斥锁合并回源。";
+  const outlineRequest = "所有问题只要按时间顺序，出现一次即可，不要重复罗列";
+  const outline = "按时间顺序只保留一次：\n\n1. 缓存击穿与互斥锁\n\n需要我按这份去重后的清单重新生成面经草稿吗？确认后我出完整版。";
+  let approvedOutlineSeen: string | undefined;
   const unsolicitedDraft = "### 一、普通问答\n**Q：缓存是什么？**\n- 历史回答：缓存用于复用数据。\n\n最后确认：标题用「临时稿」，落盘吗？回「确认」我就写入。";
   const app = createApp({ store, git: new GitWorkspace(), model: {
     ...fixture,
@@ -49,11 +54,20 @@ test("review chat keeps conversation context when switching between ordinary que
       const payload = input.startsWith("{") ? JSON.parse(input) : { question: input };
       const extracting = tools.some(({ name }) => name === "record_interview_segments");
       const assessing = tools.some(({ name }) => name === "record_missing_assessments");
-      if (extracting) assert.equal(payload.text, transcript);
+      if (extracting) {
+        assert.equal(payload.text, transcript);
+        if (payload.revisionInstruction) approvedOutlineSeen = payload.revisionInstruction;
+      }
       else if (!assessing) {
         questionsSeen.push(payload.question);
         const history = JSON.stringify(context.messages.slice(0, -1));
-        if (payload.question === "那缓存穿透呢？") assert.match(history, /面试中常说的缓存击穿是什么/);
+        if (payload.question === "面试中常说的缓存击穿是什么？") previousQuestionText = input;
+        if (payload.question === "那缓存穿透呢？") {
+          const previousUser = context.messages.slice(0, -1).findLast(message => message.role === "user");
+          assert.ok(previousUser?.role === "user");
+          restoredQuestionText = typeof previousUser.content === "string" ? previousUser.content :
+            previousUser.content.flatMap(part => part.type === "text" ? [part.text] : []).join("");
+        }
         if (payload.question === "那互斥锁和单飞有什么区别？") assert.match(history, /已整理出 1 个问题组/);
       }
       const content = extracting
@@ -65,7 +79,8 @@ test("review chat keeps conversation context when switching between ordinary que
         ? [{ type: "toolCall" as const, id: "assess", name: "record_missing_assessments", arguments: { assessments: [
             { answerIndex: 1, assessment: { direction: "方向正确", correctness: "correct", reason: "避免重复回源", gaps: [] } },
           ] } }]
-        : [{ type: "text" as const, text: payload.question === "面试中常说的缓存击穿是什么？" ? unsolicitedDraft : "普通知识回答。" }];
+        : [{ type: "text" as const, text: payload.question === "面试中常说的缓存击穿是什么？"
+          ? unsolicitedDraft : payload.question === outlineRequest ? outline : "普通知识回答。" }];
       const reason = extracting || assessing ? "toolUse" : "stop";
       const stream = createAssistantMessageEventStream();
       stream.push({ type: "done", reason, message: {
@@ -95,6 +110,8 @@ test("review chat keeps conversation context when switching between ordinary que
     assert.match((await send()).receipt?.conclusion ?? "", /我是复盘 Dot/);
     assert.equal((await send("面试中常说的缓存击穿是什么？")).receipt?.review, undefined);
     assert.equal((await send("那缓存穿透呢？")).receipt?.review, undefined);
+    assert.ok(previousQuestionText);
+    assert.equal(restoredQuestionText, previousQuestionText);
     assert.equal((await send("新面经")).receipt?.reviewStartNew, true);
     const detour = await send("面试里也会问数据库索引吗？");
     assert.equal(detour.status, "completed", JSON.stringify({ receipt: detour.receipt, questionsSeen,
@@ -110,6 +127,15 @@ test("review chat keeps conversation context when switching between ordinary que
     assert.equal(store.list("workspace_review").length, 0);
     assert.deepEqual(questionsSeen, ["面试中常说的缓存击穿是什么？", "那缓存穿透呢？",
       "面试里也会问数据库索引吗？", "那互斥锁和单飞有什么区别？"]);
+
+    assert.equal((await send(outlineRequest)).receipt?.conclusion, outline);
+    const generated = await send("是的，你按照这个生成吧");
+    assert.equal(approvedOutlineSeen, outline.split("\n\n").slice(0, 2).join("\n\n"));
+    assert.equal(generated.receipt?.review?.breakdown?.groups?.length, 1);
+    assert.equal(generated.receipt?.review?.draftID, reviewed.receipt?.review?.draftID);
+    assert.equal(store.list("workspace_review").length, 0);
+    assert.ok((await send("确认")).receipt?.savedReviewID);
+    assert.equal(store.list("workspace_review").length, 1);
   } finally {
     await app.close();
     store.close();
@@ -187,7 +213,8 @@ test("confirming a continued prose review persists the complete draft after reop
   const directory = await mkdtemp(join(tmpdir(), "personal-dot-review-"));
   const database = join(directory, "review.sqlite");
   t.after(async () => {
-    for (const suffix of ["", "-wal", "-shm"]) await rm(database + suffix, { force: true });
+    for (const suffix of ["", "-wal", "-shm", ".owner.sqlite", ".owner.sqlite-wal", ".owner.sqlite-shm"])
+      await rm(database + suffix, { force: true });
     await rmdir(directory);
   });
   let store = new Store(database);
@@ -253,6 +280,49 @@ test("confirming a continued prose review persists the complete draft after reop
     const recovered = store.get<{ interviewDate: string; review: { summaryMarkdown: string } }>("workspace_review", "older-draft");
     assert.equal(recovered?.interviewDate, "2026-12-01");
     assert.equal(recovered?.review.summaryMarkdown, body);
+
+    const newTitle = "广州万维视景科技智能体开发一面（实习）";
+    const displayedDraft = "### 一、自我介绍\n**Q：请做一下自我介绍。**\n- **历史回答**：负责检索模块。\n\n" +
+      "### 二、任务恢复\n**Q（追问）：刷新后怎么恢复？**\n- **历史回答**：从事件游标重放。";
+    for (const useTitlePrompt of [true, false]) {
+      const namedTask = (await post("/api/tasks", { mode: "review", prompt: "整理面试稿" })).json();
+      const draftRunID = useTitlePrompt ? "partial-draft" : "direct-named-draft";
+      store.event(namedTask.id, draftRunID, "run_stopped", { status: "completed", receipt: {
+        conclusion: displayedDraft + "\n\n---\n\n给个标题我就直接收录。",
+      } });
+      const url = "/api/tasks/" + namedTask.id + "/runs";
+      if (useTitlePrompt) {
+        const startSave = await post(url, { answer: "先落盘这一部分内容，我再给你后半部分的" });
+        assert.equal(startSave.statusCode, 202, startSave.body);
+        for (let i = 0; i < 50 && store.task(namedTask.id).status !== "awaiting_user"; i++) await delay(10);
+        assert.match(store.task(namedTask.id).receipt?.conclusion ?? "", /请回复要保存的面经标题/);
+        assert.equal(store.get("workspace_review", draftRunID), undefined);
+      }
+      const named = await post(url, { answer: useTitlePrompt ? newTitle : "保存为" + newTitle });
+      assert.equal(named.statusCode, 202, named.body);
+      for (let i = 0; i < 50 && store.task(namedTask.id).status !== "completed"; i++) await delay(10);
+      assert.equal(store.task(namedTask.id).receipt?.savedReviewID, draftRunID);
+      const saved = store.get<{ title: string; review: { summaryMarkdown: string } }>("workspace_review", draftRunID);
+      assert.equal(saved?.title, newTitle);
+      assert.equal(saved?.review.summaryMarkdown, displayedDraft.replaceAll("**历史回答**", "历史回答"));
+    }
+
+    const screenshotTask = (await post("/api/tasks", { mode: "review", prompt: "整理这场面试" })).json();
+    const boldHeadings = displayedDraft.replace(/^### (.*)$/gm, "**$1**");
+    store.event(screenshotTask.id, "bold-draft", "run_stopped", { status: "completed", receipt: {
+      conclusion: "### 面试转写复盘\n\n" + boldHeadings +
+        "\n\n确认无误后回复「保存，标题：" + newTitle + "」，我再落盘。",
+    } });
+    store.event(screenshotTask.id, "previous-failure", "run_stopped", { status: "completed", receipt: {
+      conclusion: "落盘没有成功。请用一句完整的保存指令再发一次。",
+    } });
+    const retry = await post("/api/tasks/" + screenshotTask.id + "/runs", { answer: "先帮我落盘这份" });
+    assert.equal(retry.statusCode, 202, retry.body);
+    for (let i = 0; i < 50 && store.task(screenshotTask.id).status !== "completed"; i++) await delay(10);
+    assert.equal(store.task(screenshotTask.id).receipt?.savedReviewID, "bold-draft");
+    const screenshotSaved = store.get<{ title: string; review: { summaryMarkdown: string } }>("workspace_review", "bold-draft");
+    assert.equal(screenshotSaved?.title, newTitle);
+    assert.equal(screenshotSaved?.review.summaryMarkdown, displayedDraft.replaceAll("**历史回答**", "历史回答"));
     assert.equal(modelCalls, 0);
   } finally {
     await app.close();
@@ -352,15 +422,22 @@ test("ambiguous text is surfaced for confirmation instead of being silently comm
   assert.equal(draft.units.at(-1)?.type, "challenge");
 });
 
-test("long review is split across model requests and only enters memory after named save", async () => {
+test("long review is split across model requests and only enters memory after named save", async (t) => {
   const source = Array.from({ length: 60 }, (_, i) =>
     `问题${i + 1}，你说的任务状态怎么恢复？我当时只恢复历史记录，没处理进行中的结果。后来把任务记录和对话记录分开，页面刷新以后分别加载。`,
   ).join("");
-  const store = new Store(":memory:");
+  const directory = await mkdtemp(join(tmpdir(), "personal-dot-review-versions-"));
+  const database = join(directory, "review.sqlite");
+  t.after(async () => {
+    for (const suffix of ["", "-wal", "-shm", ".owner.sqlite", ".owner.sqlite-wal", ".owner.sqlite-shm"])
+      await rm(database + suffix, { force: true });
+    await rmdir(directory);
+  });
+  let store = new Store(database);
   const fixture = fixtureModel({ dotID: "review" } as Parameters<typeof fixtureModel>[0]);
   const modelChunks: string[] = [];
-  const app = createApp({
-    store, git: new GitWorkspace(), model: fixture, dotModels: new Map([["review", {
+  const openApp = (activeStore: Store) => createApp({
+    store: activeStore, git: new GitWorkspace(), model: fixture, dotModels: new Map([["review", {
       ...fixture,
       model: { ...fixture.model, id: "review-pro" },
       streamFn(model, context) {
@@ -403,6 +480,7 @@ test("long review is split across model requests and only enters memory after na
       },
     }]]),
   });
+  let app = openApp(store);
   const headers = { host: "localhost", "content-type": "application/json" };
   let serial = 0;
   const post = (url: string, payload: object) => app.inject({
@@ -605,13 +683,113 @@ test("long review is split across model requests and only enters memory after na
     assert.ok(!(await get(memoryURL)).json().saved.some(({ id }: { id: string }) => id === updatedFirst.runID));
     assert.deepEqual((await get(memoryURL)).json().candidates.map(({ id }: { id: string }) => id),
       [updatedFirst.runID, secondDraft.runID]);
+    assert.equal((await post(taskURL + "/runs", { answer: "补充面经", reviewDraftRunID: secondDraft.runID })).statusCode, 202);
+    for (let i = 0; i < 50 && store.task(task.id).status !== "awaiting_user"; i++) await delay(10);
+    assert.equal((await post(taskURL + "/runs", { answer: lastPart })).statusCode, 202);
+    await waitForRun(taskURL);
+    assert.equal((await post(taskURL + "/runs", { answer: secondQuestion })).statusCode, 202);
+    const latestSecond = (await waitForRun(taskURL)).task.receipt;
+    assert.equal(latestSecond.review.breakdown.groups.length, 3);
+    assert.equal((await post(taskURL + "/runs", { answer: "修改 No.3 问题组" })).statusCode, 202);
+    for (let i = 0; i < 50 && ["planning", "executing"].includes(store.task(task.id).status); i++) await delay(10);
+    assert.equal(store.task(task.id).status, "awaiting_user");
+    assert.match(store.task(task.id).receipt?.conclusion ?? "", new RegExp(updatedFirst.runID));
+    assert.equal((await post(taskURL + "/runs", { answer: "取消修订" })).statusCode, 202);
+    assert.match((await waitForRun(taskURL)).task.receipt.conclusion, /已取消修订/);
+    assert.deepEqual(store.currentReviewDrafts(task.id).map(({ id }) => id), [latestSecond.runID, updatedFirst.runID]);
+    assert.equal((await post(taskURL + "/runs", { answer: "修改 No.3 问题组，点明是在刷新以后" })).statusCode, 202);
+    for (let i = 0; i < 50 && store.task(task.id).status !== "awaiting_user"; i++) await delay(10);
+    await app.close();
+    store.close();
+    store = new Store(database);
+    app = openApp(store);
+    assert.equal(store.task(task.id).status, "awaiting_user");
+    assert.equal((await post(taskURL + "/runs", { answer: updatedFirst.runID })).statusCode, 202);
+    const afterRestart = (await waitForRun(taskURL)).task.receipt;
+    assert.equal(afterRestart.review.breakdown.revisedFrom, updatedFirst.runID);
+    assert.equal((await post(taskURL + "/runs", { answer: "修改 No.3 问题组，点明是在刷新以后",
+      reviewDraftRunID: afterRestart.runID })).statusCode, 202);
+    const revisedFirst = (await waitForRun(taskURL)).task.receipt;
+    assert.equal(revisedFirst.review.breakdown.revisedFrom, afterRestart.runID);
+    assert.equal(revisedFirst.review.draftID, updatedFirst.review.draftID);
+    assert.equal(revisedFirst.review.breakdown.sourceText, updatedFirst.review.breakdown.sourceText);
+    const firstChangedGroup = revisedFirst.review.breakdown.groups[2];
+    assert.equal(revisedFirst.review.segments[firstChangedGroup.startIndex].analysis, "刷新后如何恢复状态？");
+    assert.deepEqual(store.reviewCandidates(task.id).find(({ id }) => id === latestSecond.runID)?.review, latestSecond.review);
+    assert.equal((await post(taskURL + "/runs", { answer: "修改 No.3 问题组",
+      reviewDraftRunID: updatedFirst.runID })).statusCode, 409);
+    assert.equal((await post(memoryURL + "/" + updatedFirst.runID, { taskID: task.id, title: "过期草稿" })).statusCode, 409);
     assert.equal((await post(taskURL + "/runs", { answer: "确认" })).statusCode, 202);
     const confirmedFirst = await waitForRun(taskURL);
-    assert.equal(confirmedFirst.task.receipt.savedReviewID, updatedFirst.runID);
+    assert.equal(confirmedFirst.task.receipt.savedReviewID, revisedFirst.runID);
     assert.equal(confirmedFirst.run.usage.requests, 0);
-    assert.deepEqual((await get(memoryURL)).json().candidates.map(({ id }: { id: string }) => id), [secondDraft.runID]);
-    assert.equal((await get(memoryURL)).json().saved.find(({ id }: { id: string }) => id === updatedFirst.runID)
-      ?.review.summaryMarkdown, updatedFirst.review.summaryMarkdown);
+    assert.deepEqual((await get(memoryURL)).json().candidates.map(({ id }: { id: string }) => id), [latestSecond.runID]);
+    assert.equal((await get(memoryURL)).json().saved.find(({ id }: { id: string }) => id === revisedFirst.runID)
+      ?.review.summaryMarkdown, revisedFirst.review.summaryMarkdown);
+
+    const originalMemory = (await get(memoryURL)).json().saved.find(({ id }: { id: string }) => id === revised.runID);
+    const beforeCapabilityQuestion = (await get(memoryURL)).json();
+    for (const answer of ["工具", "再看看"]) {
+      assert.equal((await post(lookupURL + "/runs", { answer })).statusCode, 202);
+      const inventory = await waitForRun(lookupURL);
+      assert.equal(inventory.run.usage.requests, 0);
+      assert.match(inventory.task.receipt.conclusion, /挂载了 6 个工具/);
+      assert.match(inventory.task.receipt.conclusion, /update_interview_memory/);
+    }
+    for (const answer of ["目前是否有能够修改某一份面经的能力", "现在你应该可以保存好后，我再让你续写已保存的那一份了是吧"]) {
+      assert.equal((await post(lookupURL + "/runs", { answer })).statusCode, 202);
+      const capability = await waitForRun(lookupURL);
+      assert.equal(capability.run.usage.requests, 0);
+      assert.match(capability.task.receipt.conclusion, /续写面经『完整标题』.*确认.*更新原面经/);
+      assert.match(capability.task.receipt.conclusion, /删除指定问题组.*待收录草稿可以按问题组修订/);
+    }
+    assert.deepEqual((await get(memoryURL)).json(), beforeCapabilityQuestion);
+
+    const continuationURL = lookupURL;
+    assert.equal((await post(continuationURL + "/runs", { answer: "续写面经『深信服二面复盘』" })).statusCode, 202);
+    for (let i = 0; i < 50 && store.task(otherSession.json().id).status !== "awaiting_user"; i++) await delay(10);
+    assert.equal(store.task(otherSession.json().id).receipt?.reviewAppendFrom, "saved:" + originalMemory.id);
+    assert.equal((await post(continuationURL + "/runs", { answer: supplement })).statusCode, 202);
+    const continuation = (await waitForRun(continuationURL)).task.receipt;
+    assert.equal(continuation.review.breakdown.groups.at(-1).number, originalMemory.review.breakdown.groups.length + 1);
+    assert.ok(continuation.review.summaryMarkdown.startsWith(originalMemory.review.summaryMarkdown + "\n\n"));
+    const before = (await get(memoryURL)).json().saved;
+    assert.equal(before.find(({ id }: { id: string }) => id === originalMemory.id).review.summaryMarkdown,
+      originalMemory.review.summaryMarkdown);
+    for (let retry = 0; retry < 2; retry++) {
+      assert.equal((await post(continuationURL + "/runs", { answer: "确认" })).statusCode, 202);
+      assert.equal((await waitForRun(continuationURL)).task.receipt.savedReviewID, originalMemory.id);
+    }
+    const after = (await get(memoryURL)).json();
+    assert.equal(after.saved.length, before.length);
+    assert.ok(!after.candidates.some(({ id }: { id: string }) => id === continuation.runID));
+    const updatedMemory = after.saved.find(({ id }: { id: string }) => id === originalMemory.id);
+    assert.equal(updatedMemory.review.summaryMarkdown, continuation.review.summaryMarkdown);
+    assert.equal(updatedMemory.title, originalMemory.title);
+    assert.equal(updatedMemory.interviewDate, originalMemory.interviewDate);
+
+    assert.equal((await post(continuationURL + "/runs", { answer: "删除面经『深信服二面复盘』的第 2 组" })).statusCode, 202);
+    const removal = (await waitForRun(continuationURL)).task.receipt;
+    assert.match(removal.conclusion, /删除原第 2 组后的草稿/);
+    const previousCount = updatedMemory.review.breakdown.groups.length;
+    assert.deepEqual(removal.review.breakdown.groups.map(({ number }: { number: number }) => number),
+      Array.from({ length: previousCount - 1 }, (_, index) => index + 1));
+    assert.doesNotMatch(removal.review.summaryMarkdown, /刷新后如何恢复状态/);
+    assert.deepEqual((await get(memoryURL)).json().saved, after.saved);
+    assert.equal((await post(continuationURL + "/runs", { answer: "确认" })).statusCode, 202);
+    assert.equal((await waitForRun(continuationURL)).task.receipt.savedReviewID, originalMemory.id);
+    const afterRemoval = (await get(memoryURL)).json().saved;
+    assert.equal(afterRemoval.length, after.saved.length);
+    assert.equal(afterRemoval.find(({ id }: { id: string }) => id === originalMemory.id).review.summaryMarkdown, removal.review.summaryMarkdown);
+
+    assert.equal((await post(continuationURL + "/runs", { answer: "给面经『深信服二面复盘』追加：" + supplement })).statusCode, 202);
+    const added = (await waitForRun(continuationURL)).task.receipt;
+    assert.equal(added.review.breakdown.groups.at(-1).number, previousCount);
+    assert.deepEqual((await get(memoryURL)).json().saved, afterRemoval);
+    assert.equal((await post(continuationURL + "/runs", { answer: "确认" })).statusCode, 202);
+    assert.equal((await waitForRun(continuationURL)).task.receipt.savedReviewID, originalMemory.id);
+    assert.equal((await get(memoryURL)).json().saved.find(({ id }: { id: string }) => id === originalMemory.id).review.summaryMarkdown,
+      added.review.summaryMarkdown);
 
     const withoutSource = await post("/api/tasks", { mode: "review", prompt: "生成一份面试复盘总结" });
     const emptyID = withoutSource.json().id;
