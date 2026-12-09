@@ -12,6 +12,7 @@ import type { StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { RunUsage, Task } from "../types.js";
 import type { Usage } from "@earendil-works/pi-ai";
 import { calculateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { deepSeekUsage, withDeepSeekUsage } from "./deepseek-usage.js";
 
 export type PiModel = {
   model: Model<Api>;
@@ -29,8 +30,10 @@ export function availableModels(provider: PiModel | undefined, overrides: Readon
 }
 
 export function recordModelUsage(usage: RunUsage, reported: Usage) {
-  const total = calculateContextTokens(reported);
-  if (!total) return;
+  const raw = deepSeekUsage(reported);
+  if (raw === null) return;
+  const total = raw?.total ?? calculateContextTokens(reported);
+  if (!raw && !total) return;
   usage.reportedRequests++;
   usage.input += reported.input;
   usage.output += reported.output;
@@ -254,7 +257,7 @@ export function configuredModel(env = process.env): PiModel | undefined {
   return {
     model: { ...baseModel, api },
     thinkingLevel,
-    streamFn,
+    streamFn: url.origin === "https://api.deepseek.com" ? withDeepSeekUsage(streamFn) : streamFn,
   };
 }
 

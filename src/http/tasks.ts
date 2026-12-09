@@ -1,4 +1,5 @@
 import type { FastifyInstance } from "fastify";
+import type { GroupTurn } from "../infra/group-turn.js";
 import { Type } from "typebox";
 import type { DotRuntime } from "../agents/runtime.js";
 import { interviewRevisionNumber } from "../agents/interview-review/breakdown.js";
@@ -263,6 +264,7 @@ export function registerTaskRoutes(
         answer: Type.Optional(string(16000)),
         mentions: Type.Optional(Type.Array(string(64), { minItems: 1, maxItems: 30, uniqueItems: true })),
         autoClaim: Type.Optional(Type.Boolean()),
+        turnID: Type.Optional(Type.String({ pattern: "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$" })),
         mentionRepositoryID: Type.Optional(string(64)),
         reviewDraftRunID: Type.Optional(string(64)),
         sourceOnly: Type.Optional(string(500)),
@@ -280,6 +282,7 @@ export function registerTaskRoutes(
     const taskID = param(request);
     const run = await operation(request, taskID, false, async (item) => {
       const task = store.task(taskID);
+      if (args.turnID && !args.autoClaim) throw new Error("INVALID_INPUT");
       if (args.repositorySelection) {
         if (task.mode !== "inspect" || task.groupID || task.repositoryID || task.baseCommitSha || task.activeRepositorySource ||
             !args.answer || args.sourceOnly || args.reviewDraftRunID || args.resumeQuestionnaire ||
@@ -300,8 +303,18 @@ export function registerTaskRoutes(
             (args.mentionRepositoryID && (owner === "zhuma" || !args.mentions?.includes("zhuma"))))
           throw new Error("INVALID_INPUT");
         const repository = args.mentionRepositoryID ? store.require<Repository>("repository", args.mentionRepositoryID) : undefined;
+        const turn = args.turnID ? store.require<GroupTurn>("group_turn", args.turnID) : undefined;
+        if (turn) {
+          if (turn.groupID !== group.id || turn.route.action === "clarify" || turn.route.ownerId !== owner ||
+              (turn.taskID && turn.taskID !== task.id)) throw new Error("INVALID_INPUT");
+          const boundRunID = turn.runID;
+          if (boundRunID) {
+            if (turn.startFingerprint && turn.startFingerprint !== item.fingerprint) throw new Error("IDEMPOTENCY_CONFLICT");
+            return store.require<Run>("run", boundRunID);
+          }
+        }
         return runtime.start(task, args.answer, item, false, undefined, undefined, undefined, undefined,
-          { members: args.mentions ?? [], repository, autoClaim: args.autoClaim });
+          { members: args.mentions ?? [], repository, autoClaim: args.autoClaim, turn });
       }
       if (args.reviewDraftRunID) {
         if (task.mode !== "review" || !args.answer || args.sourceOnly || args.resumeQuestionnaire ||

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>运行观测 · Personal Dot</title>
+    <link rel="stylesheet" href="/assets/styles.css" />
+    <link rel="stylesheet" href="/assets/observability.css" />
+    <script type="module" src="/assets/observability.js"></script>
+  </head>
+  <body>
+    <main class="observability">
+      <header class="overview-header">
+        <div>
+          <a class="workspace-back" href="/">← 返回工作台</a>
+          <h1>运行观测</h1>
+          <p>Langfuse 全部已记录运行 · Token 统计基于真实模型调用</p>
+        </div>
+        <div class="manga-mascot" aria-hidden="true"><span>✦</span><b>•ᴗ•</b><span>✧</span></div>
+        <button id="refresh" type="button">刷新</button>
+      </header>
+      <p id="run-status" role="status"></p>
+      <div id="dashboard" hidden>
+        <section id="overview-stats" class="overview-stats" aria-label="运行总览"></section>
+        <div class="stat-groups">
+          <section aria-labelledby="dot-stats-title"><h2 id="dot-stats-title">每个 Dot</h2><div id="dot-stats" class="stat-cards"></div></section>
+          <section aria-labelledby="group-stats-title"><h2 id="group-stats-title">每个群聊</h2><div id="group-stats" class="stat-cards"></div></section>
+        </div>
+        <div class="run-toolbar">
+          <h2 id="runs-title">运行链路</h2>
+          <button type="button" id="clear-filter" hidden></button>
+          <label><input id="failed-only" type="checkbox" /> 只看有失败的链路</label>
+        </div>
+      </div>
+      <section id="runs" class="run-list" aria-label="最近运行"></section>
+      <nav class="run-pagination" aria-label="运行链路分页" hidden>
+        <button type="button" id="previous-page">上一页</button>
+        <span id="page-info" aria-live="polite"></span>
+        <button type="button" id="next-page">下一页</button>
+      </nav>
+      <template id="run-template">
+        <details class="run">
+          <summary>
+            <span class="run-heading"><strong></strong><time></time></span>
+            <span class="run-metrics"></span>
+          </summary>
+          <div class="run-detail"></div>
+        </details>
+      </template>
+    </main>
+  </body>
+</html>

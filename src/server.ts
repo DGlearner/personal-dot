@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { DotRuntime } from "./agents/runtime.js";
 import { registerAssistantRoutes } from "./http/assistants.js";
 import { registerMemoryRoutes } from "./http/memories.js";
+import { registerObservabilityRoutes } from "./http/observability.js";
 import { createOperation } from "./http/operation.js";
 import { registerProfileRoutes } from "./http/profile.js";
 import { registerTaskChangeRoutes } from "./http/task-changes.js";
@@ -14,6 +15,8 @@ import { registerWorkbenchRoutes } from "./http/workbench.js";
 import { registerWorkspaceMemoryRoutes } from "./http/workspace-memory.js";
 import { Store } from "./infra/db.js";
 import { GitWorkspace } from "./infra/git.js";
+import { configuredTracing, langfuseConfiguration, type RunTracing } from "./infra/langfuse.js";
+import { LangfuseReader } from "./infra/langfuse-reader.js";
 import { configuredDotModels, configuredModel, type PiModel } from "./infra/model.js";
 import { SandboxManager, type TestRunner } from "./infra/sandbox.js";
 
@@ -31,6 +34,8 @@ export function createApp(options: {
   sandbox?: TestRunner;
   model?: PiModel;
   dotModels?: ReadonlyMap<string, PiModel>;
+  tracing?: RunTracing;
+  langfuseReader?: LangfuseReader;
 }) {
   const { store, git, model } = options;
   const app = Fastify({ bodyLimit: 160_000, logger: false });
@@ -40,6 +45,7 @@ export function createApp(options: {
     options.sandbox ?? new SandboxManager(git),
     model,
     options.dotModels,
+    options.tracing,
   );
   const operation = createOperation(store);
   store.recover();
@@ -81,7 +87,7 @@ export function createApp(options: {
   });
 
   registerWorkbenchRoutes(app, store, git, operation, model, options.dotModels);
-  registerAssistantRoutes(app, store, operation, model, options.dotModels);
+  registerAssistantRoutes(app, store, operation, model, options.dotModels, options.tracing);
   registerTaskRoutes(app, store, git, runtime, operation);
   registerTaskEventRoutes(app, store);
   registerTaskChangeRoutes(app, store, git, runtime, operation);
@@ -89,9 +95,11 @@ export function createApp(options: {
   registerProfileRoutes(app, store, operation);
   registerWorkspaceMemoryRoutes(app, store, operation);
   registerWebRoutes(app, web);
+  registerObservabilityRoutes(app, store, options.langfuseReader);
 
   app.addHook("preClose", async () => {
     await runtime.close();
+    await options.tracing?.close().catch(() => console.warn("LANGFUSE_FLUSH_FAILED"));
   });
   return app;
 }
@@ -101,11 +109,14 @@ if (
   resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
   const store = new Store();
+  const langfuse = langfuseConfiguration();
   const app = createApp({
     store,
     git: new GitWorkspace(),
     model: configuredModel(),
     dotModels: configuredDotModels(),
+    tracing: configuredTracing(),
+    langfuseReader: langfuse && new LangfuseReader(langfuse),
   });
   const close = async () => {
     await app.close();

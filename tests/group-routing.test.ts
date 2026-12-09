@@ -90,9 +90,12 @@ test("the automatic group route runs independent Dot replies concurrently in one
     const group = (await post("/api/groups", { name: "多视角", memberIDs: ["resume", "review"] })).json();
     const message = "分别写一条简历经历、预测面试追问";
     const routing = await post(`/api/groups/${group.id}/route`, { message });
-    assert.deepEqual(routing.json(), { action: "new_task", ownerId: "resume", respondentIds: ["resume", "review"] });
+    assert.deepEqual(routing.json(), { action: "new_task", ownerId: "resume", respondentIds: ["resume", "review"],
+      turnID: routing.json().turnID });
     const task = (await post("/api/tasks", { groupID: group.id, mode: "resume", prompt: message })).json();
-    const run = await post(`/api/tasks/${task.id}/runs`, { mentions: routing.json().respondentIds, autoClaim: true });
+    const run = await post(`/api/tasks/${task.id}/runs`, {
+      mentions: routing.json().respondentIds, autoClaim: true, turnID: routing.json().turnID,
+    });
     assert.equal(run.statusCode, 202, run.body);
     const runID = run.json().id;
     for (let attempt = 0; attempt < 250; attempt++) {
@@ -126,22 +129,26 @@ test("the group can answer without a model and retains delegated sources when dr
   };
   try {
     const group = (await post("/api/groups", { name: "验证来源", memberIDs: ["resume", "review", "zhuma"] })).json();
-    const route = (message: string) => post(`/api/groups/${group.id}/route`, { message });
+    const route = async (message: string) => {
+      const { turnID, ...route } = (await post(`/api/groups/${group.id}/route`, { message })).json();
+      assert.ok(turnID);
+      return route;
+    };
     const run = async (prompt: string) => {
       const task = (await post("/api/tasks", { groupID: group.id, mode: "resume", prompt })).json();
       const started = await post(`/api/tasks/${task.id}/runs`, { autoClaim: true });
       assert.equal(started.statusCode, 202, started.body);
       return wait(task.id);
     };
-    assert.deepEqual((await route("大家好")).json(), { action: "new_task", ownerId: "resume" });
+    assert.deepEqual(await route("大家好"), { action: "new_task", ownerId: "resume" });
     assert.equal((await run("大家好")).receipt?.conclusion, "你好，我在。有什么想聊的？");
-    assert.deepEqual((await route("这个帮我看看")).json(), { action: "clarify" });
+    assert.deepEqual(await route("这个帮我看看"), { action: "clarify" });
 
     const path = demoRepo(".runtime/group-routing-fixtures");
     store.put("repository", { id: "resume-verified", name: "ExampleService", path, defaultRef: "HEAD" });
     store.put("repository", { id: "resume-missing", name: "UnavailableService", path: path + "-missing", defaultRef: "HEAD" });
     const verified = "核实 ExampleService 项目实现，再写成一条简历经历";
-    assert.deepEqual((await route(verified)).json(), { action: "new_task", ownerId: "resume" });
+    assert.deepEqual(await route(verified), { action: "new_task", ownerId: "resume" });
     const result = await run(verified);
     assert.equal(result.status, "awaiting_user");
     assert.ok(result.receipt?.evidenceSource);
@@ -288,7 +295,11 @@ test("verified group resume keeps its source through the questionnaire, save, an
     const path = demoRepo(".runtime/group-routing-fixtures");
     store.put("repository", { id: "resume-verified", name: "ExampleService", path, defaultRef: "HEAD" });
     const prompt = "核实 ExampleService 项目实现，再写成一条简历经历";
-    const route = (message: string, taskID?: string) => post(`/api/groups/${group.id}/route`, { message, taskID });
+    const route = async (message: string, taskID?: string) => {
+      const { turnID, ...route } = await post(`/api/groups/${group.id}/route`, { message, taskID });
+      assert.ok(turnID);
+      return route;
+    };
     assert.deepEqual(await route(prompt), { action: "new_task", ownerId: "resume" });
     const task = await post("/api/tasks", { groupID: group.id, mode: "resume", prompt });
     const waiting = await run(task.id, { autoClaim: true });

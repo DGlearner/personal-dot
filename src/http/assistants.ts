@@ -4,7 +4,9 @@ import type { Store } from "../infra/db.js";
 import { availableModels, type PiModel } from "../infra/model.js";
 import { routeGroupMessage } from "../agents/group-routing.js";
 import { dots } from "../agents/index.js";
-import type { ChatGroup, CustomDot, DotSettings, Task } from "../types.js";
+import type { RunTracing } from "../infra/langfuse.js";
+import type { GroupTurn } from "../infra/group-turn.js";
+import type { ChatGroup, CustomDot, DotSettings, Operation, Task } from "../types.js";
 import { id } from "../utils.js";
 import type { OperationHandler } from "./operation.js";
 import { input, object, param, string } from "./request.js";
@@ -15,6 +17,7 @@ export function registerAssistantRoutes(
   operation: OperationHandler,
   model?: PiModel,
   dotModels: ReadonlyMap<string, PiModel> = new Map(),
+  tracing?: RunTracing,
 ) {
   const models = availableModels(model, dotModels);
   app.post("/api/groups/:id/route", async (request) => {
@@ -33,11 +36,23 @@ export function registerAssistantRoutes(
         role: (builtin ? dots[builtin].capabilities?.description ?? "" : custom?.role ?? "").slice(0, 350),
       };
     });
-    return routeGroupMessage(message, members, task && ownerId ? {
+    const current = task && ownerId ? {
       ownerId, status: task.status, topic: (task.title || task.prompt).slice(0, 350),
       recent: store.recentUserInputs(task.id).map((input) => input.slice(0, 250)),
       reply: task.receipt?.conclusion.slice(0, 500),
-    } : undefined, model);
+    } : undefined;
+    const route = async (item?: Operation) => {
+      const turnID = id();
+      const decide = (provider?: PiModel) => routeGroupMessage(message, members, current, provider);
+      const result = tracing ? await tracing.route(turnID, group.id, model, decide) : { route: await decide(model) };
+      const response = { ...result.route, turnID };
+      return store.transaction(() => {
+        store.put<GroupTurn>("group_turn", { id: turnID, groupID: group.id, ...result });
+        if (item) store.put("operation", { ...item, state: "done", response });
+        return response;
+      });
+    };
+    return request.headers["idempotency-key"] === undefined ? route() : operation(request, undefined, true, route);
   });
   app.post("/api/dots/:id/settings", async (request) => {
     const dotID = param(request);

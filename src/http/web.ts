@@ -19,6 +19,9 @@ export function registerWebRoutes(
         .send(await readFile(resolve(web, "index.html"))),
     );
   }
+  app.get("/observability", async (_request, reply) =>
+    reply.type("text/html; charset=utf-8").send(await readFile(resolve(web, "observability.html"))),
+  );
   app.get("/assets/*", async (request, reply) => {
     const file = param(request, "*");
     if (!/^(?:(?:core|view|js)\/(?:[\w-]+\/)*)?[\w-]+\.(?:js|css)$/.test(file))

@@ -291,6 +291,7 @@ export function bindComposer() {
         mentions: respondents.length ? respondents : undefined,
         mentionRepositoryID: recipient !== "zhuma" && respondents.includes("zhuma") ? $("repo").value || undefined : undefined,
         autoClaim: autoRoute ? true : undefined,
+        turnID: autoRoute?.turnID,
       } : undefined;
       const mode = recipient === "zhuma" ? "inspect" :
         ["review", "resume"].includes(recipient) ? recipient : "chat";

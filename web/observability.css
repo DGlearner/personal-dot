@@ -1,0 +1,89 @@
+.observability {
+  --panel-ink: #29213c;
+  --panel-lilac: #e8dcff;
+  --panel-red: #9c203b;
+  max-width: 1180px;
+  margin: auto;
+  padding: clamp(16px, 5vw, 56px);
+  color: var(--panel-ink);
+}
+.overview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: clamp(14px, 3vw, 28px);
+  border: 3px solid var(--panel-ink);
+  box-shadow: 6px 6px 0 var(--panel-ink);
+  background: radial-gradient(circle, #bd9de460 1.5px, transparent 1.8px) 0 0 / 10px 10px,
+    linear-gradient(110deg, #fffaf0 32%, #e8dcff);
+}
+.overview-header h1 { margin: 12px 0 0; font-size: clamp(32px, 6vw, 52px); line-height: 1.2; }
+.overview-header p, .run-heading time { margin: 0; color: var(--muted); }
+.workspace-back { font-weight: 700; }
+.manga-mascot { display: flex; align-items: center; gap: 8px; margin-left: auto; color: #623793; }
+.manga-mascot b {
+  display: grid;
+  place-items: center;
+  width: 78px;
+  aspect-ratio: 1;
+  border: 3px solid var(--panel-ink);
+  border-radius: 46% 52% 48% 42%;
+  background: #fff4cf;
+  box-shadow: 4px 4px 0 var(--panel-ink);
+  color: var(--panel-ink);
+  font-size: 25px;
+  transform: rotate(-8deg);
+}
+#refresh {
+  padding: 8px 18px;
+  border: 2px solid var(--ink);
+  background: var(--yellow);
+  box-shadow: 3px 3px 0 var(--ink);
+  font-weight: 700;
+}
+.run-list { display: grid; gap: 14px; }
+.run-pagination { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 24px; }
+.run-pagination button { padding: 4px 10px; border: 1px solid var(--panel-ink); background: var(--panel-lilac); }
+.overview-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 22px 0; }
+.overview-stats > div, .stat-card {
+  padding: 12px 14px;
+  border: 2px solid var(--panel-ink);
+  background: #fffaf0;
+  box-shadow: 3px 3px 0 var(--panel-ink);
+}
+.overview-stats > div:nth-child(2) { background: #dbf5fa; }
+.overview-stats > div:nth-child(3) { background: #ffe0e8; }
+.overview-stats strong { display: block; font-size: clamp(19px, 3vw, 28px); }
+.stat-groups { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
+.stat-groups h2, .run-toolbar h2 { margin: 0; font-size: 20px; }
+.stat-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 142px), 1fr)); gap: 10px; margin-top: 8px; }
+.stat-card { text-align: left; background: var(--panel-lilac); }
+.stat-card:hover, .stat-card[aria-pressed="true"] { background: #d5befa; }
+.stat-card[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--panel-ink), 3px 3px 0 var(--panel-ink); }
+.stat-card b, .stat-card small { display: block; }
+.stat-card strong { overflow-wrap: anywhere; }
+.run-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin: 24px 0 10px; }
+.run-toolbar label { margin-left: auto; cursor: pointer; }
+.run-toolbar button { border: 1px solid var(--panel-ink); background: var(--panel-lilac); }
+.run { border: 2px solid var(--ink); background: var(--paper); box-shadow: 3px 3px 0 var(--ink); }
+.run.run-failed { border-color: var(--panel-red); box-shadow: 3px 3px 0 var(--panel-red); }
+.run-failed > summary { background: #ffe7ec; color: var(--panel-red); }
+.run summary { padding: 12px 16px; }
+.run-heading { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.run-metrics { display: block; margin-left: 16px; color: var(--muted); font-size: .9rem; }
+.run-detail { padding: 14px 16px; border-top: 1px solid var(--ink); overflow-wrap: anywhere; }
+.run-detail p { margin: 0 0 10px; }
+.run-detail ol { margin: 0; padding-left: 18px; list-style: none; border-left: 1px solid #a29a89; }
+.run-detail li { margin: 7px 0; }
+.run-detail li span { display: block; color: var(--muted); font-size: .88rem; }
+.call-step { padding: 4px 8px; }
+.call-failed { background: #ffe7ec; border-left: 3px solid var(--panel-red); color: var(--panel-red); }
+
+@media (max-width: 620px) {
+  .manga-mascot { display: none; }
+  .stat-groups { grid-template-columns: 1fr; gap: 16px; }
+  .overview-stats { grid-template-columns: repeat(2, 1fr); }
+  .overview-stats > div:first-child { grid-column: 1 / -1; }
+  .run-toolbar label { margin-left: 0; }
+}
