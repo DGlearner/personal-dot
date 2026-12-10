@@ -27,7 +27,9 @@ export function registerMemoryRoutes(
       }),
     );
     return operation(request, undefined, false, () => {
-      const subject = args.scope === "user" ? "local" : (args.subject ?? "");
+      if (args.scope !== "user" && !args.subject) throw new Error("INVALID_INPUT");
+      if (args.scope === "user" && args.subject !== undefined) throw new Error("INVALID_INPUT");
+      const subject = args.scope === "user" ? "local" : args.subject!;
       if (args.scope !== "user") store.require(args.scope, subject);
       const parent = args.replaces
         ? store.require<Memory>("memory", args.replaces)
@@ -53,34 +55,34 @@ export function registerMemoryRoutes(
   });
   app.post("/api/memories/:id/:action", async (request) => {
     input(request, none);
-    return operation(request, undefined, false, () =>
-      store.transaction(() => {
-        const memory = store.require<Memory>("memory", param(request));
-        const action = param(request, "action");
-        if (action === "approve" && memory.status === "candidate") {
-          if (memory.replaces) {
-            const previous = store.require<Memory>("memory", memory.replaces);
-            if (previous.status !== "active")
-              throw new Error("MEMORY_CONFLICT");
-            store.put("memory", { ...previous, status: "superseded" });
-          }
-          return store.put("memory", {
-            ...memory,
-            status: "active",
-            approvedAt: now(),
-          });
+    const action = param(request, "action");
+    if (action !== "approve" && action !== "revoke") throw new Error("NOT_FOUND");
+    const memoryID = param(request);
+    return operation(request, undefined, false, () => {
+      const memory = store.require<Memory>("memory", memoryID);
+      if (action === "approve" && memory.status === "candidate") {
+        if (memory.replaces) {
+          const previous = store.require<Memory>("memory", memory.replaces);
+          if (previous.status !== "active")
+            throw new Error("MEMORY_CONFLICT");
+          store.put("memory", { ...previous, status: "superseded" });
         }
-        if (
-          action === "revoke" &&
-          ["active", "candidate"].includes(memory.status)
-        )
-          return store.put("memory", {
-            ...memory,
-            status: "revoked",
-            revokedAt: now(),
-          });
-        throw new Error("MEMORY_CONFLICT");
-      }),
-    );
+        return store.put("memory", {
+          ...memory,
+          status: "active",
+          approvedAt: now(),
+        });
+      }
+      if (
+        action === "revoke" &&
+        ["active", "candidate"].includes(memory.status)
+      )
+        return store.put("memory", {
+          ...memory,
+          status: "revoked",
+          revokedAt: now(),
+        });
+      throw new Error("MEMORY_CONFLICT");
+    });
   });
 }

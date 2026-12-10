@@ -1,53 +1,98 @@
 import { mkdirSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { InterviewReview, Operation, ReviewCandidate, Run, Task } from "../types.js";
+import type { InterviewReview, Operation, ResumeDraft, ReviewCandidate, Run, Task } from "../types.js";
 import { json, now } from "../utils.js";
 import { withInterviewReviewFormat } from "../agents/interview-review/format-review.js";
 import { reviewDraftKey } from "../agents/interview-review/memory.js";
 
+const operationRetentionMs = 7 * 24 * 60 * 60 * 1000;
+const operationPruneBatch = 200;
+export const taskEventPageSize = 200;
+
 export class Store {
+  readonly db: DatabaseSync;
+  private readonly path: string;
+  private owner?: { release: () => void };
+  private readonly transactionEvents: Set<string>[] = [];
+  private readonly eventListeners = new Map<string, Set<() => void>>();
+  constructor(path = resolve(".runtime/personal-dot.sqlite")) {
+    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
+    this.db = new DatabaseSync(path);
+    this.path = path === ":memory:" ? path : realpathSync.native(path);
+    this.db.exec("PRAGMA busy_timeout=5000;");
+    const versionRow = this.db.prepare("PRAGMA user_version").get() as { user_version?: number } | undefined;
+    const version = Number(versionRow?.user_version ?? 0);
+    if (version > 1) throw new Error("DATABASE_VERSION_UNSUPPORTED");
+    if (version === 0) {
+      this.db.exec(`
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(kind,id));
+        CREATE TABLE IF NOT EXISTS timeline (seq INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL, data TEXT NOT NULL);
+      `);
+    }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS timeline_task_seq ON timeline(task,seq);
+      CREATE INDEX IF NOT EXISTS timeline_task_type_seq ON timeline(task, json_extract(data, '$.type'), seq);
+      CREATE INDEX IF NOT EXISTS operation_unknown_resource ON records(json_extract(data, '$.resource'))
+        WHERE kind='operation' AND json_extract(data, '$.state')='unknown';
+      CREATE INDEX IF NOT EXISTS operation_done_at ON records(json_extract(data, '$.doneAt'))
+        WHERE kind='operation' AND json_extract(data, '$.state')='done';
+      CREATE INDEX IF NOT EXISTS operation_running ON records(id)
+        WHERE kind='operation' AND json_extract(data, '$.state')='running';
+    `);
+    if (version === 0) this.db.exec("PRAGMA user_version=1;");
+  }
+
   completedReceipt(taskID: string, runID: string, includePartial = false): import("../types.js").Receipt | undefined {
     const row = this.db.prepare(`
       SELECT json_extract(data, '$.data.receipt') AS receipt FROM timeline
       WHERE task = ? AND json_extract(data, '$.runID') = ?
         AND json_extract(data, '$.type') = 'run_stopped'
+        AND json_type(data, '$.data.receipt') = 'object'
         AND (json_extract(data, '$.data.status') = 'completed'
           OR (? = 1 AND json_extract(data, '$.data.status') = 'awaiting_user'))
       ORDER BY seq DESC LIMIT 1
     `).get(taskID, runID, Number(includePartial));
     return typeof row?.receipt === "string" ? JSON.parse(row.receipt) : undefined;
   }
-  readonly db: DatabaseSync;
-  private readonly path: string;
-  private owner?: { release: () => void };
-  private transactionDepth = 0;
-  constructor(path = resolve(".runtime/personal-dot.sqlite")) {
-    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
-    this.db = new DatabaseSync(path);
-    this.path = path === ":memory:" ? path : realpathSync.native(path);
-    this.db.exec(`
-      PRAGMA journal_mode=WAL;
-      CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(kind,id));
-      CREATE TABLE IF NOT EXISTS timeline (seq INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL, data TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS timeline_task_seq ON timeline(task,seq);
-      PRAGMA user_version=1;
-    `);
+
+  latestResumeDraft(taskID: string): ResumeDraft | undefined {
+    const row = this.db.prepare(`
+      SELECT json_extract(data, '$.data.receipt.resume') AS draft FROM timeline
+      WHERE task = ? AND json_extract(data, '$.type') = 'run_stopped'
+        AND json_extract(data, '$.data.status') = 'completed'
+        AND json_type(data, '$.data.receipt.resume') = 'object'
+      ORDER BY seq DESC LIMIT 1
+    `).get(taskID);
+    return typeof row?.draft === "string" ? JSON.parse(row.draft) as ResumeDraft : undefined;
   }
 
   transaction<T>(fn: () => T): T {
-    const savepoint = this.transactionDepth ? `nested_${this.transactionDepth}` : undefined;
+    const depth = this.transactionEvents.length;
+    const savepoint = depth ? `nested_${depth}` : undefined;
     this.db.exec(savepoint ? `SAVEPOINT ${savepoint}` : "BEGIN IMMEDIATE");
-    this.transactionDepth++;
+    const events = new Set<string>();
+    this.transactionEvents.push(events);
+    let committed = false;
     try {
       const result = fn();
+      if (result && typeof (result as unknown as PromiseLike<unknown>).then === "function")
+        throw new Error("ASYNC_TRANSACTION_NOT_SUPPORTED");
       this.db.exec(savepoint ? `RELEASE ${savepoint}` : "COMMIT");
+      committed = true;
       return result;
     } catch (error) {
-      this.db.exec(savepoint ? `ROLLBACK TO ${savepoint}; RELEASE ${savepoint}` : "ROLLBACK");
+      try {
+        if (savepoint) this.db.exec(`ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`);
+        else if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      } catch {
+        // SQLite may have already rolled back on fatal/auto-abort errors.
+      }
       throw error;
     } finally {
-      this.transactionDepth--;
+      this.transactionEvents.pop();
+      if (committed) for (const taskID of events) this.notifyTask(taskID);
     }
   }
 
@@ -59,7 +104,7 @@ export class Store {
       lock?.exec("PRAGMA busy_timeout=0; BEGIN IMMEDIATE");
     } catch (error) {
       lock?.close();
-      if ((error as { errcode?: number }).errcode === 5) throw new Error("DATABASE_BUSY");
+      if ((((error as { errcode?: number }).errcode ?? 0) & 0xff) === 5) throw new Error("DATABASE_BUSY");
       throw error;
     }
     const owner = { release: () => {
@@ -72,12 +117,14 @@ export class Store {
   }
 
   put<T extends { id: string }>(kind: string, item: T): T {
+    const operation = kind === "operation" ? item as T & Operation : undefined;
+    const data = operation?.state === "done" && !operation.doneAt ? { ...item, doneAt: now() } : item;
     this.db
       .prepare(
         "INSERT INTO records VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data",
       )
-      .run(kind, item.id, json(item));
-    return item;
+      .run(kind, item.id, json(data));
+    return data as T;
   }
 
   get<T>(kind: string, id: string): T | undefined {
@@ -102,8 +149,7 @@ export class Store {
       .map((row) => JSON.parse(String(row.data)) as T);
   }
 
-  listConversations(query = "") {
-    const search = query.trim();
+  listConversations() {
     const rows = this.db.prepare(`
       SELECT records.data, COALESCE(
         json_extract(latest.data, '$.createdAt'),
@@ -113,21 +159,9 @@ export class Store {
       LEFT JOIN timeline AS latest ON latest.seq = (
         SELECT seq FROM timeline WHERE task = records.id ORDER BY seq DESC LIMIT 1
       )
-      WHERE records.kind = 'task' AND json_type(records.data, '$.collaboration') IS NULL AND (
-        ? = '' OR instr(lower(json_extract(records.data, '$.prompt')), lower(?)) > 0
-        OR instr(lower(json_extract(records.data, '$.title')), lower(?)) > 0
-        OR EXISTS (
-          SELECT 1 FROM timeline AS message
-          WHERE message.task = records.id AND instr(lower(CASE json_extract(message.data, '$.type')
-            WHEN 'run_started' THEN json_extract(message.data, '$.data.answer')
-            WHEN 'assistant' THEN json_extract(message.data, '$.data.text')
-            WHEN 'run_stopped' THEN json_extract(message.data, '$.data.receipt.conclusion')
-          END), lower(?)) > 0
-        )
-      )
+      WHERE records.kind = 'task' AND json_type(records.data, '$.collaboration') IS NULL
       ORDER BY lastActiveAt DESC, latest.seq DESC, records.rowid DESC
-      LIMIT ?
-    `).all(search, search, search, search, search ? 30 : -1);
+    `).all();
     return rows.map((row) => ({
       ...(JSON.parse(String(row.data)) as Task),
       lastActiveAt: typeof row.lastActiveAt === "string" ? row.lastActiveAt : undefined,
@@ -145,14 +179,39 @@ export class Store {
     this.db
       .prepare("INSERT INTO timeline(task,data) VALUES(?,?)")
       .run(taskID, json({ taskID, runID, type, data, createdAt: now() }));
+    this.notifyTask(taskID);
+  }
+
+  subscribeTask(taskID: string, listener: () => void) {
+    const listeners = this.eventListeners.get(taskID) ?? new Set<() => void>();
+    listeners.add(listener);
+    this.eventListeners.set(taskID, listeners);
+    return () => {
+      listeners.delete(listener);
+      if (!listeners.size && this.eventListeners.get(taskID) === listeners) this.eventListeners.delete(taskID);
+    };
+  }
+
+  private notifyTask(taskID: string) {
+    const transaction = this.transactionEvents.at(-1);
+    if (transaction) { transaction.add(taskID); return; }
+    const listeners = this.eventListeners.get(taskID);
+    if (listeners?.size) {
+      const snapshot = [...listeners];
+      queueMicrotask(() => {
+        for (const listener of snapshot) {
+          try { listener(); } catch (error) { console.error("TASK_LISTENER_FAILED", error); }
+        }
+      });
+    }
   }
 
   events(taskID: string, after: number) {
     return this.db
       .prepare(
-        "SELECT * FROM timeline WHERE task=? AND seq>? ORDER BY seq LIMIT 200",
+        "SELECT * FROM timeline WHERE task=? AND seq>? ORDER BY seq LIMIT ?",
       )
-      .all(taskID, after)
+      .all(taskID, after, taskEventPageSize)
       .map((row) => {
         const event = JSON.parse(String(row.data));
         const review = event.type === "run_stopped" ? event.data?.receipt?.review : undefined;
@@ -161,14 +220,14 @@ export class Store {
       });
   }
 
-  recentUserInputs(taskID: string) {
+  recentUserInputs(taskID: string, limit = 3) {
     const rows = this.db.prepare(`
       SELECT json_extract(data, '$.data.answer') AS message
       FROM timeline
       WHERE task = ? AND json_extract(data, '$.type') = 'run_started'
         AND json_type(data, '$.data.answer') = 'text'
-      ORDER BY seq DESC LIMIT 3
-    `).all(taskID);
+      ORDER BY seq DESC LIMIT ?
+    `).all(taskID, limit);
     return rows.reverse().map((row) => String(row.message));
   }
 
@@ -182,15 +241,17 @@ export class Store {
       reason?: string; status: Run["status"]; usage?: Run["usage"];
       receipt: NonNullable<Task["receipt"]>; budget?: { tokens: number };
     } };
-    const recent = this.db.prepare(`
-      SELECT data FROM timeline WHERE task = ? AND json_extract(data, '$.runID') = ?
-        AND json_extract(data, '$.type') IN ('budget_stop', 'model_requested')
-      ORDER BY seq DESC LIMIT 2
-    `).all(taskID, stopped.runID).map(({ data }) => JSON.parse(String(data)) as {
-      type: string; data: { reason?: string; phase?: string; detail?: string; tokenAllowance?: number };
-    });
-    return { ...stopped.data, budgetStop: recent.find(({ type }) => type === "budget_stop")?.data,
-      lastRequest: recent.find(({ type }) => type === "model_requested")?.data };
+    const latestEvent = (type: string) => {
+      const found = this.db.prepare(`
+        SELECT data FROM timeline WHERE task = ? AND json_extract(data, '$.runID') = ?
+          AND json_extract(data, '$.type') = ?
+        ORDER BY seq DESC LIMIT 1
+      `).get(taskID, stopped.runID, type);
+      return found ? (JSON.parse(String(found.data)) as {
+        data: { reason?: string; phase?: string; detail?: string; tokenAllowance?: number };
+      }).data : undefined;
+    };
+    return { ...stopped.data, budgetStop: latestEvent("budget_stop"), lastRequest: latestEvent("model_requested") };
   }
 
   recentSourceRuns(taskID: string) {
@@ -283,12 +344,13 @@ export class Store {
         savedAtByDraft.set(key, saved.reviewedAt);
     }
     const seenDrafts = new Set<string>();
+    const dismissedIDs = new Set(this.list<{ id: string }>("workspace_review_dismissed").map(({ id }) => id));
     return this.reviewCandidates(taskID).filter((candidate) => {
       const key = reviewDraftKey(candidate);
       if (seenDrafts.has(key)) return false;
       seenDrafts.add(key);
       return !savedIDs.has(candidate.id) &&
-        !this.get("workspace_review_dismissed", candidate.id) &&
+        !dismissedIDs.has(candidate.id) &&
         candidate.reviewedAt >= (savedAtByDraft.get(key) ?? "");
     });
   }
@@ -296,7 +358,7 @@ export class Store {
   recentReviewReplies(taskID: string, limit = 2) {
     const rows = this.db.prepare(
       "SELECT data FROM timeline WHERE task = ? AND json_extract(data, '$.type') = 'run_stopped' " +
-      "AND json_extract(data, '$.data.status') = 'completed' ORDER BY seq DESC LIMIT ?",
+      "AND json_extract(data, '$.data.status') = 'completed' AND json_type(data, '$.data.receipt') = 'object' ORDER BY seq DESC LIMIT ?",
     ).all(taskID, limit);
     return rows.map(({ data }) => {
       const event = JSON.parse(String(data)) as { runID: string; createdAt: string; data: { receipt: import("../types.js").Receipt } };
@@ -308,9 +370,11 @@ export class Store {
   recover() {
     if (!this.owner) throw new Error("DATABASE_OWNER_REQUIRED");
     this.transaction(() => {
-      for (const task of this.list<Task>("task")) {
-        if (!["planning", "executing", "verifying"].includes(task.status))
-          continue;
+      const activeTasks = this.db.prepare(
+        "SELECT data FROM records WHERE kind='task' AND json_extract(data, '$.status') IN ('planning','executing','verifying')",
+      ).all();
+      for (const { data } of activeTasks) {
+        const task = JSON.parse(String(data)) as Task;
         this.saveTask({ ...task, status: "awaiting_user" });
         const run = task.runID && this.get<Run>("run", task.runID);
         if (run)
@@ -324,8 +388,9 @@ export class Store {
           reason: "RUN_INTERRUPTED",
         });
       }
-      for (const operation of this.list<Operation>("operation")) {
-        if (operation.state !== "running") continue;
+      const running = this.db.prepare("SELECT data FROM records WHERE kind='operation' AND json_extract(data, '$.state')='running'").all();
+      for (const { data } of running) {
+        const operation = JSON.parse(String(data)) as Operation;
         const task = operation.cancelRunID && operation.resource ? this.get<Task>("task", operation.resource) : undefined;
         if (task && task.runID === operation.cancelRunID) {
           this.put<Operation>("operation", { ...operation, state: "done", response: task });
@@ -337,12 +402,57 @@ export class Store {
     });
   }
 
+  hasUnknownOperation(resource: string) {
+    return !!this.db.prepare(`SELECT 1 FROM records WHERE kind='operation'
+      AND json_extract(data, '$.state')='unknown' AND json_extract(data, '$.resource')=? LIMIT 1`).get(resource);
+  }
+
+  unknownOperations(resource?: string): Operation[] {
+    const query = "SELECT data FROM records WHERE kind='operation' AND json_extract(data, '$.state')='unknown'";
+    const rows = resource === undefined ? this.db.prepare(query + " ORDER BY rowid DESC").all()
+      : this.db.prepare(query + " AND json_extract(data, '$.resource')=? ORDER BY rowid DESC").all(resource);
+    return rows.map(({ data }) => JSON.parse(String(data)) as Operation);
+  }
+
+  pruneOperations(time = Date.now()) {
+    const cutoff = new Date(time - operationRetentionMs).toISOString();
+    return this.transaction(() => {
+      // Historical receipts without a completion date get the full retry window from the first upgrade.
+      const epoch = this.get<{ id: string; at: string }>("metadata", "operation_retention") ??
+        this.put("metadata", { id: "operation_retention", at: new Date(time).toISOString() });
+      const completed = "SELECT rowid FROM records WHERE kind='operation' AND json_extract(data, '$.state')='done'";
+      const removedLegacy = epoch.at <= cutoff ? Number(this.db.prepare(`DELETE FROM records WHERE rowid IN (
+        ${completed} AND json_extract(data, '$.doneAt') IS NULL LIMIT ?
+      )`).run(operationPruneBatch).changes) : 0;
+      if (removedLegacy === operationPruneBatch) return removedLegacy;
+      return removedLegacy + Number(this.db.prepare(`DELETE FROM records WHERE rowid IN (
+        ${completed} AND json_extract(data, '$.doneAt') <= ?
+        ORDER BY json_extract(data, '$.doneAt') LIMIT ?
+      )`).run(cutoff, operationPruneBatch - removedLegacy).changes);
+    });
+  }
+
+  pruneGroupTurns(time = Date.now()) {
+    const cutoff = new Date(time - operationRetentionMs).toISOString();
+    return Number(this.db.prepare(`
+      DELETE FROM records WHERE rowid IN (
+        SELECT rowid FROM records WHERE kind='group_turn'
+          AND json_type(data, '$.createdAt') = 'text'
+          AND json_extract(data, '$.createdAt') <= ?
+        LIMIT ?
+      )
+    `).run(cutoff, operationPruneBatch).changes);
+  }
+
   removeOperation(id: string) {
     this.db.prepare("DELETE FROM records WHERE kind='operation' AND id=?").run(id);
   }
 
   close() {
-    this.db.close();
-    this.owner?.release();
+    try {
+      this.db.close();
+    } finally {
+      this.owner?.release();
+    }
   }
 }

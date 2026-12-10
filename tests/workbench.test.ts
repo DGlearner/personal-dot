@@ -48,7 +48,9 @@ test("anchored patch preserves a long CRLF file and can retry a bad anchor", asy
     const args = { path, expectedDigest: digest(original), anchorLine: 601, expectedOld: old, replacement };
     assert.equal(observed.get(path), args.expectedDigest);
     await assert.rejects(patch.execute("bad", { ...args, anchorLine: 600 }), /ANCHOR_MISMATCH/);
-    assert.deepEqual(store.get("operation", "run/bad"), {
+    const { doneAt, ...recordedFailure } = store.require<import("../src/types.js").Operation>("operation", "run/bad");
+    assert.ok(Number.isFinite(Date.parse(doneAt ?? "")));
+    assert.deepEqual(recordedFailure, {
       id: "run/bad", fingerprint: digest({ ...args, anchorLine: 600 }),
       resource: task.id, state: "done", response: { error: "ANCHOR_MISMATCH" },
     });
@@ -143,7 +145,7 @@ test(
       assert.equal(registered.statusCode, 200, registered.body);
       const repo = registered.json();
       const catalog = (await post("/api/tasks", {
-        mode: "inspect", prompt: "你现在能够识别哪些项目？",
+        mode: "inspect", prompt: "现在你能看得到哪几个项目",
       })).json() as Task;
       assert.equal(catalog.repositoryID, null);
       assert.equal((await post("/api/tasks/" + catalog.id + "/runs", {})).statusCode, 202);

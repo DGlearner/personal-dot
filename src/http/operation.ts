@@ -40,8 +40,7 @@ export function createOperation(store: Store) {
       if (existing.state !== "retryable") throw new Error("OPERATION_BUSY");
     }
     if (resource && mutating.has(resource)) throw new Error("TASK_BUSY");
-    if (mode === true && resource && store.list<Operation>("operation")
-      .some((operation) => operation.resource === resource && operation.state === "unknown"))
+    if (mode === true && resource && store.hasUnknownOperation(resource))
       throw new Error("OPERATION_UNKNOWN");
     const item: Operation = { id, fingerprint, state: "running", resource, route: request.url,
       recovery: mode === true ? "external" : "retryable" };
@@ -54,7 +53,7 @@ export function createOperation(store: Store) {
         return response as T;
       });
       store.put("operation", item);
-      const response = await work(item);
+      await work(item);
       const completed = store.get<Operation>("operation", id);
       if (completed?.state !== "done") throw new Error("OPERATION_RECEIPT_REQUIRED");
       return completed.response as T;
@@ -65,11 +64,11 @@ export function createOperation(store: Store) {
         mode === true &&
         !(
           error instanceof Error &&
-          /^(?:REVIEW_STALE|TASK_NOT_READY|DIFF_EMPTY|PATH_FORBIDDEN|WORKTREE_NOT_READY|WORKTREE_DIRTY)$/.test(
+          /^(?:NOT_FOUND|REVIEW_STALE|TASK_NOT_READY|DIFF_EMPTY|PATH_FORBIDDEN|WORKTREE_NOT_READY|WORKTREE_DIRTY)$/.test(
             error.message,
           )
         );
-      if (unknown) store.put("operation", { ...item, state: "unknown" });
+      if (unknown) store.put("operation", { ...(latest ?? item), state: "unknown" });
       else if (latest?.state === "running") store.removeOperation(item.id);
       throw error;
     } finally {

@@ -1,4 +1,5 @@
 import type { FastifyInstance } from "fastify";
+import { rm } from "node:fs/promises";
 import { basename } from "node:path";
 import { Type } from "typebox";
 import { dots } from "../agents/index.js";
@@ -31,25 +32,17 @@ export function registerWorkbenchRoutes(
     customDots: store.list<CustomDot>("custom_dot"),
     groups: store.list<ChatGroup>("chat_group"),
   }));
-  app.get("/api/tasks/search", async (request) => {
-    const { q } = request.query as { q?: unknown };
-    if (typeof q !== "string" || !q.trim() || q.length > 200)
-      throw new Error("INVALID_INPUT");
-    return store.listConversations(q);
-  });
   app.get("/api/operations/:id", async (request) =>
     store.require<Operation>("operation", param(request)),
   );
   app.get("/api/operations", async (request) => {
     const { resource } = request.query as { resource?: unknown };
     if (resource !== undefined && (typeof resource !== "string" || resource.length > 200)) throw new Error("INVALID_INPUT");
-    return store.list<Operation>("operation").filter((item) => item.state === "unknown" &&
-      (resource === undefined || item.resource === resource));
+    return store.unknownOperations(resource);
   });
   app.post("/api/operations/:id/resolve", async (request) => {
     const key = param(request);
     const { note } = input(request, object({ note: string(1000) }));
-    if (!note.trim()) throw new Error("INVALID_INPUT");
     const unknown = store.require<Operation>("operation", key);
     return operation(request, unknown.resource, false, () => {
       const item = store.require<Operation>("operation", key);
@@ -62,19 +55,45 @@ export function registerWorkbenchRoutes(
       request,
       object({ path: string(1500), ref: Type.Optional(string(200)) }),
     );
-    return operation(request, undefined, "retryable", async (item) => {
-      const remote = githubRepository(args.path);
+    const remote = githubRepository(args.path);
+    if (remote && args.ref !== undefined) throw new Error("INVALID_INPUT");
+    return operation(request, remote ? "repository/" + remote.sourceURL : undefined, "retryable", async (item) => {
       if (remote) {
-        const previous = remote.commit && store.list<Repository>("repository").find(
+        const previous = remote.commit && store.list<Repository>("repository", { includeArchived: true }).find(
           (entry) => entry.sourceURL === remote.sourceURL && entry.defaultRef === remote.commit,
         );
-        if (previous) return completeOperation(store, item, () => ({ repository: previous,
-          commitSha: previous.defaultRef, status: { branch: "snapshot", dirty: false } }));
+        if (previous) {
+          const { archivedAt: _archivedAt, ...repository } = previous;
+          return completeOperation(store, item, () => ({ repository: store.put<Repository>("repository", repository),
+            commitSha: repository.defaultRef, status: { branch: "snapshot", dirty: false } }));
+        }
         const { path, sha } = await git.fetchGitHub(remote);
-        return completeOperation(store, item, () => ({
-          repository: store.put<Repository>("repository", { id: id(), name: remote.name, path, defaultRef: sha, sourceURL: remote.sourceURL }),
-          commitSha: sha, status: { branch: "snapshot", dirty: false },
-        }));
+        let redundant = false;
+        try {
+          return completeOperation(store, item, () => {
+            const matched = store.list<Repository>("repository", { includeArchived: true }).find(
+              (entry) => entry.sourceURL === remote.sourceURL && entry.defaultRef === sha,
+            );
+            if (matched) {
+              redundant = true;
+              const { archivedAt: _archivedAt, ...repository } = matched;
+              return {
+                repository: store.put<Repository>("repository", repository),
+                commitSha: sha,
+                status: { branch: "snapshot", dirty: false },
+              };
+            }
+            return {
+              repository: store.put<Repository>("repository", { id: id(), name: remote.name, path, defaultRef: sha, sourceURL: remote.sourceURL }),
+              commitSha: sha, status: { branch: "snapshot", dirty: false },
+            };
+          });
+        } catch (error) {
+          await rm(path, { recursive: true, force: true, maxRetries: 4 }).catch(() => {});
+          throw error;
+        } finally {
+          if (redundant) await rm(path, { recursive: true, force: true, maxRetries: 4 }).catch(() => {});
+        }
       }
       const path = await git.root(args.path);
       const ref = args.ref ?? "HEAD";
@@ -82,7 +101,7 @@ export function registerWorkbenchRoutes(
       const next = { id: id(), name: basename(path), path, defaultRef: ref };
       const status = await git.status(next);
       return completeOperation(store, item, () => {
-        const previous = store.list<Repository>("repository").find((repo) => repo.path === path);
+        const previous = store.list<Repository>("repository", { includeArchived: true }).find((repo) => repo.path === path);
         const repository = store.put("repository", { ...next, id: previous?.id ?? next.id });
         return { repository, commitSha, status };
       });

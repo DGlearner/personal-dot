@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   lstat,
@@ -12,14 +12,24 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { Repository, Task } from "../types.js";
 import { digest, id } from "../utils.js";
 
 const exec = promisify(execFile);
 const shaPattern = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const taskIdPattern = /^[a-zA-Z0-9_-]{1,100}$/;
 const restricted =
   /^(?:\.git|\.env(?:\..*)?|node_modules|\.ssh|\.aws|\.runtime)$/i;
+const windowsReserved = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+const sameRepoPath = (left: string, right: string) =>
+  process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+
+function assertSha(sha: string) {
+  if (!shaPattern.test(sha)) throw new Error("COMMIT_INVALID");
+  return sha;
+}
 
 export function repoPath(value: string, rootAllowed = false): string {
   const path = value.replaceAll("\\", "/");
@@ -36,6 +46,7 @@ export function repoPath(value: string, rootAllowed = false): string {
           part === "." ||
           part === ".." ||
           restricted.test(part) ||
+          windowsReserved.test(part) ||
           /[. ]$/.test(part),
       )
   )
@@ -64,38 +75,54 @@ export function githubRepository(input: string) {
 export class GitWorkspace {
   constructor(readonly runtimeRoot = resolve(".runtime")) {}
 
+  private gitArgs(args: string[], publicFetch?: { proxy?: string }) {
+    return [
+      "-c",
+      "core.hooksPath=" + resolve(this.runtimeRoot, "disabled-hooks"),
+      "-c",
+      "core.fsmonitor=false",
+      "-c",
+      "diff.external=",
+      "-c",
+      "core.sshCommand=false",
+      ...(publicFetch ? ["-c", "credential.helper=", "-c", "core.askPass=",
+        "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always"] : []),
+      ...(publicFetch?.proxy ? ["-c", "http.proxy=" + publicFetch.proxy] : []),
+      ...args,
+    ];
+  }
+
+  private gitEnv(publicFetch?: { proxy?: string }) {
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)),
+    );
+    return {
+      ...env,
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_NO_LAZY_FETCH: "1",
+      ...(publicFetch ? {
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+      } : {}),
+    };
+  }
+
   private async git(
     cwd: string,
     args: string[],
     signal?: AbortSignal,
     publicFetch?: { proxy?: string },
+    timeoutMs = 15_000,
   ): Promise<string> {
-    const env = Object.fromEntries(
-      Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)),
-    );
     const { stdout } = await exec(
       "git",
-      [
-        "-c",
-        "core.hooksPath=" + resolve(this.runtimeRoot, "disabled-hooks"),
-        "-c",
-        "core.fsmonitor=false",
-        ...(publicFetch ? ["-c", "credential.helper=", "-c", "core.askPass=",
-          "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always"] : []),
-        ...(publicFetch?.proxy ? ["-c", "http.proxy=" + publicFetch.proxy] : []),
-        ...args,
-      ],
+      this.gitArgs(args, publicFetch),
       {
         cwd,
-        env: {
-          ...env, GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1",
-          ...(publicFetch ? {
-            GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
-          } : {}),
-        },
+        env: this.gitEnv(publicFetch),
         windowsHide: true,
         maxBuffer: 2 * 1024 * 1024,
-        timeout: 15_000,
+        timeout: timeoutMs,
         signal,
       },
     );
@@ -114,10 +141,11 @@ export class GitWorkspace {
         !proxyURL.username && !proxyURL.password && !proxyURL.search && !proxyURL.hash
         ? proxyURL.origin : undefined;
       const publicFetch = { proxy };
-      await this.git(path, ["init", "--bare"], undefined, publicFetch);
+      await this.git(path, ["init", "--bare"], undefined, publicFetch, 45_000);
       await this.git(path, ["fetch", "--depth=1", "--no-tags", "--no-recurse-submodules",
-        "--", remote.sourceURL + ".git", remote.commit ?? "HEAD"], undefined, publicFetch);
-      const sha = await this.resolveCommit({ path }, "FETCH_HEAD");
+        "--", remote.sourceURL + ".git", remote.commit ?? "HEAD"], undefined, publicFetch, 45_000);
+      const sha = assertSha((await this.git(path, ["rev-parse", "--verify", "--end-of-options", "FETCH_HEAD^{commit}"],
+        undefined, publicFetch)).trim());
       if (remote.commit && sha !== remote.commit) throw new Error("COMMIT_INVALID");
       await this.git(path, ["update-ref", "refs/heads/snapshot", sha], undefined, publicFetch);
       return { path, sha };
@@ -160,7 +188,8 @@ export class GitWorkspace {
   }
 
   async listFiles(path: string, sha: string) {
-    return (await this.git(path, ["ls-tree", "-rz", sha]))
+    assertSha(sha);
+    return (await this.git(path, ["ls-tree", "-rz", "--end-of-options", sha]))
       .split("\0")
       .flatMap((item) => {
         const tab = item.indexOf("\t");
@@ -181,53 +210,111 @@ export class GitWorkspace {
     limit: number,
     signal?: AbortSignal,
   ) {
-    if (/[\r\n\0]/.test(query)) throw new Error("INVALID_QUERY");
+    assertSha(sha);
+    if (!query || /[\r\n\0]/.test(query)) throw new Error("INVALID_QUERY");
+    if (limit <= 0) return [];
     const path = repoReadPath(scope, true);
-    let output: string;
-    try {
-      output = await this.git(
-        repository.path,
-        [
-          "--literal-pathspecs",
-          "grep",
-          "-F",
-          "-i",
-          "-I",
-          "-n",
-          "-z",
-          "-m",
-          "4",
-          "-e",
-          query,
-          sha,
-          "--",
-          ...(path === "." ? [] : [path]),
-        ],
-        signal,
-      );
-    } catch (error) {
-      if ((error as { code?: unknown }).code === 1) return [];
-      throw error;
-    }
-    return output
-      .split("\n")
-      .flatMap((line) => {
-        const [name, number, text] = line.split("\0");
-        if (!name?.startsWith(sha + ":") || !number || text === undefined)
-          return [];
+    const args = this.gitArgs([
+      "--literal-pathspecs",
+      "grep",
+      "-F",
+      "-i",
+      "-I",
+      "-n",
+      "-z",
+      "-m",
+      "4",
+      "-e",
+      query,
+      sha,
+      "--",
+      ...(path === "." ? [] : [path]),
+    ]);
+    return new Promise<{ path: string; line: number; text: string }[]>((resolvePromise, rejectPromise) => {
+      signal?.throwIfAborted();
+      const child = spawn("git", args, {
+        cwd: repository.path,
+        env: this.gitEnv(),
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const matches: { path: string; line: number; text: string }[] = [];
+      let buffer = "";
+      let stderr = "";
+      let settled = false;
+      let earlyStop = false;
+      const timer = setTimeout(() => {
+        child.kill();
+        finishError(new Error("GIT_SEARCH_TIMEOUT"));
+      }, 15_000);
+      timer.unref();
+      const onAbort = () => {
+        child.kill();
+        finishError(signal?.reason instanceof Error ? signal.reason : new Error("RUN_CANCELLED"));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const finishError = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectPromise(error);
+      };
+      const pushLine = (line: string) => {
+        const clean = line.endsWith("\r") ? line.slice(0, -1) : line;
+        const firstSep = clean.indexOf("\0");
+        const secondSep = firstSep >= 0 ? clean.indexOf("\0", firstSep + 1) : -1;
+        if (firstSep < 0 || secondSep < 0) return;
+        const name = clean.slice(0, firstSep);
+        const number = clean.slice(firstSep + 1, secondSep);
+        const text = clean.slice(secondSep + 1).replace(/\r$/, "");
+        if (!name.startsWith(sha + ":") || !number) return;
         try {
-          return [
-            {
-              path: repoPath(name.slice(sha.length + 1)),
-              line: Number(number),
-              text: text.slice(0, 400),
-            },
-          ];
+          matches.push({
+            path: repoPath(name.slice(sha.length + 1)),
+            line: Number(number),
+            text: text.slice(0, 400),
+          });
         } catch {
-          return [];
+          // Skip restricted or malformed paths.
         }
-      })
-      .slice(0, limit);
+      };
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {
+        if (settled || earlyStop) return;
+        buffer += chunk;
+        let newline = buffer.indexOf("\n");
+        while (newline >= 0) {
+          pushLine(buffer.slice(0, newline));
+          buffer = buffer.slice(newline + 1);
+          if (matches.length >= limit) {
+            earlyStop = true;
+            child.kill();
+            break;
+          }
+          newline = buffer.indexOf("\n");
+        }
+      });
+      child.stderr.on("data", (chunk: string) => {
+        if (stderr.length < 2048) stderr += chunk;
+      });
+      child.once("error", (error) => finishError(error));
+      child.once("close", (code) => {
+        if (settled) return;
+        if (!earlyStop && buffer) pushLine(buffer);
+        settled = true;
+        cleanup();
+        if (earlyStop || code === 0 || code === 1) {
+          resolvePromise(matches.slice(0, limit));
+        } else {
+          rejectPromise(new Error(stderr.trim() || "GIT_SEARCH_FAILED"));
+        }
+      });
+    });
   }
 
   async readLines(
@@ -238,13 +325,16 @@ export class GitWorkspace {
     requestedEnd: number,
     signal?: AbortSignal,
   ) {
+    assertSha(sha);
     const path = repoReadPath(value);
     const entry = await this.git(
       repository.path,
-      ["--literal-pathspecs", "ls-tree", sha, "--", path],
+      ["--literal-pathspecs", "ls-tree", "-l", "--end-of-options", sha, "--", path],
       signal,
     );
-    if (!/^100(?:644|755) blob /.test(entry)) throw new Error("FILE_NOT_FOUND");
+    const meta = entry.match(/^100(?:644|755) blob [0-9a-f]+\s+(\d+)\t/);
+    if (!meta) throw new Error("FILE_NOT_FOUND");
+    if (Number(meta[1]) > 1_048_576) throw new Error("READ_LIMIT");
     const content = await this.git(
       repository.path,
       ["cat-file", "blob", sha + ":" + path],
@@ -273,37 +363,13 @@ export class GitWorkspace {
     };
   }
 
-  async createWorktree(repository: Repository, sha: string, taskID: string) {
-    const root = resolve(this.runtimeRoot, "worktrees");
-    const path = resolve(root, taskID);
-    await mkdir(root, { recursive: true });
-    const branch = "personal-dot/" + taskID;
-    // A restart can happen after Git creates the checkout but before SQLite saves it.
-    const registered = (await this.git(repository.path, ["worktree", "list", "--porcelain", "-z"]))
-      .split("\0\0")
-      .some((entry) => {
-        const [location, head, ref] = entry.split("\0");
-        return location?.startsWith("worktree ") &&
-          resolve(location.slice("worktree ".length)) === path &&
-          head === "HEAD " + sha && ref === "branch refs/heads/" + branch;
-      });
-    if (registered && await this.root(path) === await realpath(path)) return path;
-    await this.git(repository.path, [
-      "-c",
-      "core.autocrlf=false",
-      "worktree",
-      "add",
-      "-b",
-      branch,
-      "--",
-      path,
-      sha,
-    ]);
-    return path;
-  }
-
   async releaseWorktree(repository: Repository, task: Task) {
-    const path = resolve(this.runtimeRoot, "worktrees", task.id);
+    if (!taskIdPattern.test(task.id)) throw new Error("WORKTREE_NOT_READY");
+    const worktreesRoot = resolve(this.runtimeRoot, "worktrees");
+    const path = resolve(worktreesRoot, task.id);
+    const rel = relative(worktreesRoot, path);
+    if (!rel || isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep))
+      throw new Error("WORKTREE_NOT_READY");
     if (task.workspaceMode === "current" || task.worktreePath !== path ||
         !task.commitSha ||
         await this.resolveCommit(repository, "refs/heads/personal-dot/" + task.id) !== task.commitSha)
@@ -321,15 +387,17 @@ export class GitWorkspace {
 
   async assertHead(task: Task) {
     if (!task.worktreePath || !task.baseCommitSha) throw new Error("WORKTREE_REQUIRED");
+    assertSha(task.baseCommitSha);
     if (await this.resolveCommit({ path: task.worktreePath }, "HEAD") !== task.baseCommitSha)
       throw new Error("WORKTREE_HEAD_CHANGED");
     return task.worktreePath;
   }
 
   async currentChanges(path: string, sha: string) {
+    assertSha(sha);
     const names = await Promise.all([
-      this.git(path, ["diff", "--name-only", "--no-renames", "-z", sha, "--"]),
-      this.git(path, ["diff", "--cached", "--name-only", "--no-renames", "-z", sha, "--"]),
+      this.git(path, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", sha, "--"]),
+      this.git(path, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", sha, "--"]),
     ]);
     return [...new Set(names.flatMap((value) => value.split("\0").filter(Boolean)))];
   }
@@ -380,11 +448,13 @@ export class GitWorkspace {
         throw new Error("PATH_FORBIDDEN");
     }
     const rel = relative(canonicalRoot, await realpath(full));
+    const parts = rel.split(sep);
     if (
       !rel ||
       isAbsolute(rel) ||
       rel === ".." ||
       rel.startsWith(".." + sep) ||
+      parts.some((part) => restricted.test(part) || windowsReserved.test(part)) ||
       !(await lstat(full)).isFile()
     )
       throw new Error("PATH_FORBIDDEN");
@@ -398,11 +468,9 @@ export class GitWorkspace {
       const root = await this.assertHead(task);
       const entry = await this.git(root, ["--literal-pathspecs", "ls-tree", task.baseCommitSha!, "--", path]);
       if (!/^100(?:644|755) blob /.test(entry)) throw new Error("FILE_NOT_FOUND");
-      const samePath = (item: string) => process.platform === "win32"
-        ? item.toLowerCase() === path.toLowerCase() : item === path;
-      if (task.baselineDirtyPaths?.some(samePath) ||
-          (!task.editedPaths?.includes(path) &&
-            (await this.currentChanges(root, task.baseCommitSha!)).some(samePath)))
+      if (task.baselineDirtyPaths?.some((item) => sameRepoPath(item, path)) ||
+          (!task.editedPaths?.some((item) => sameRepoPath(item, path)) &&
+            (await this.currentChanges(root, task.baseCommitSha!)).some((item) => sameRepoPath(item, path))))
         throw new Error("PATCH_CONFLICT");
     }
     const full = await this.worktreeFile(task.worktreePath, path);
@@ -424,7 +492,9 @@ export class GitWorkspace {
     const path = repoPath(value);
     if (
       !task.allowedPaths.some(
-        (item) => item === path || path.startsWith(item + "/"),
+        (item) => sameRepoPath(item, path) || (process.platform === "win32"
+          ? path.toLowerCase().startsWith(item.toLowerCase() + "/")
+          : path.startsWith(item + "/")),
       )
     )
       throw new Error("PATH_FORBIDDEN");
@@ -463,7 +533,19 @@ export class GitWorkspace {
       if ((await this.readEditable(task, path)).fileDigest !== expected)
         throw new Error("PATCH_CONFLICT");
       signal?.throwIfAborted();
-      await rename(temporary, current.full);
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await rename(temporary, current.full);
+          break;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (process.platform === "win32" && (code === "EPERM" || code === "EACCES") && attempt < 3) {
+            await delay(20);
+            continue;
+          }
+          throw error;
+        }
+      }
       return { path: current.path, before: expected, after: digest(content) };
     } finally {
       await unlink(temporary).catch(() => {});
@@ -485,57 +567,5 @@ export class GitWorkspace {
       "--",
       ...paths,
     ]);
-  }
-
-  async commit(task: Task, message: string, expected: string) {
-    if (task.workspaceMode === "current") throw new Error("TASK_NOT_READY");
-    const path = task.worktreePath;
-    if (!path || !task.baseCommitSha) throw new Error("WORKTREE_REQUIRED");
-    const branch = (await this.git(path, ["branch", "--show-current"])).trim();
-    if (branch !== "personal-dot/" + task.id) throw new Error("REVIEW_STALE");
-    const changed = (
-      await this.git(path, [
-        "diff",
-        "--no-ext-diff",
-        "--name-only",
-        "-z",
-        task.baseCommitSha,
-        "--",
-      ])
-    )
-      .split("\0")
-      .filter(Boolean);
-    if (!changed.length) throw new Error("DIFF_EMPTY");
-    changed.forEach((item) => this.editPath(task, item));
-    if (digest(await this.diff(task)) !== expected)
-      throw new Error("REVIEW_STALE");
-    await this.git(path, ["--literal-pathspecs", "add", "--", ...changed]);
-    const staged = await this.git(path, [
-      "diff",
-      "--cached",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--no-renames",
-      "--binary",
-      task.baseCommitSha,
-      "--",
-    ]);
-    if (
-      digest(staged) !== expected ||
-      digest(await this.diff(task)) !== expected
-    )
-      throw new Error("REVIEW_STALE");
-    await this.git(path, [
-      "-c",
-      "commit.gpgSign=false",
-      "-c",
-      "user.name=Personal Dot",
-      "-c",
-      "user.email=personal-dot@localhost",
-      "commit",
-      "-m",
-      message,
-    ]);
-    return this.resolveCommit({ path }, "HEAD");
   }
 }

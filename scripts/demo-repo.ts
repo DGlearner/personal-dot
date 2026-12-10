@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export function demoRepo(parent: string) {
   mkdirSync(parent, { recursive: true });
@@ -48,5 +49,5 @@ test("container input has no Git metadata, host socket or network interface", ()
   return path;
 }
 
-if (process.argv[1]?.endsWith("demo-repo.ts"))
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
   console.log(demoRepo(resolve(".runtime/demo")));

@@ -44,9 +44,10 @@ export function recordModelUsage(usage: RunUsage, reported: Usage) {
 
 export function directConversationOptions(model: PiModel["model"]) {
   if (model.api !== "openai-completions" ||
-      URL.parse(model.baseUrl)?.hostname !== "api.deepseek.com") return {};
+      URL.parse(model.baseUrl)?.origin !== "https://api.deepseek.com") return {};
   return {
     onPayload(payload: unknown) {
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
       const params = { ...payload as Record<string, unknown> };
       delete params.reasoning_effort;
       return { ...params, thinking: { type: "disabled" } };
@@ -110,32 +111,6 @@ export function fixtureModel(task: Task): PiModel {
         feedback: "先直接回答问题，再给出一条可检查的依据。",
         practice: "如果面试官追问边界条件，你会怎么解释？",
       });
-    } else if (turn === 1 && tools.has("read_worktree_file")) {
-      content = call("read_worktree_file", { path: task.allowedPaths[0] });
-    } else if (
-      turn === 2 &&
-      tools.has("apply_patch") &&
-      typeof data?.content === "string" &&
-      data.content.includes("TODO personal-dot fixture")
-    ) {
-      const lines = data.content.split(/\r?\n/);
-      const index = lines.findIndex((line: string) => line.includes("TODO personal-dot fixture"));
-      const expectedOld = lines[index]!;
-      content = call("apply_patch", {
-        path: data.path,
-        expectedDigest: data.fileDigest,
-        anchorLine: index + 1,
-        expectedOld,
-        replacement: expectedOld.replace(
-          "TODO personal-dot fixture",
-          "Verified personal-dot fixture",
-        ),
-      });
-    } else if (tools.has("run_command") && (
-      (turn === 3 && data?.after) ||
-      (turn === 2 && typeof data?.content === "string" && data.content.includes("Verified personal-dot fixture"))
-    )) {
-      content = call("run_command", { command: "test" });
     } else if (turn === 1 && tools.has("list_repo_files")) {
       content = call("list_repo_files", {});
     } else if (turn === 2 && data?.files?.length) {
@@ -193,6 +168,7 @@ export function fixtureModel(task: Task): PiModel {
 function makeModel(
   modelID: string,
   baseUrl: string,
+  contextWindow = 32_768,
 ): Model<"openai-completions"> {
   return {
     id: modelID,
@@ -203,7 +179,7 @@ function makeModel(
     reasoning: false,
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 32_768,
+    contextWindow,
     maxTokens: 2_048,
   };
 }
@@ -225,6 +201,10 @@ export function configuredModel(env = process.env): PiModel | undefined {
   const requestedEffort = env.PERSONAL_DOT_REASONING_EFFORT?.trim() || "off";
   const thinkingLevel = thinkingLevels.find((level) => level === requestedEffort);
   if (!thinkingLevel) throw new Error("MODEL_REASONING_EFFORT_INVALID");
+  const rawWindow = env.PERSONAL_DOT_CONTEXT_WINDOW?.trim();
+  const contextWindow = rawWindow ? Number(rawWindow) : 32_768;
+  if (!Number.isInteger(contextWindow) || contextWindow < 4_096 || contextWindow > 2_000_000)
+    throw new Error("MODEL_CONTEXT_WINDOW_INVALID");
   const url = URL.parse(endpoint);
   if (
     !url ||
@@ -240,7 +220,7 @@ export function configuredModel(env = process.env): PiModel | undefined {
   )
     throw new Error("MODEL_URL_INVALID");
   const baseModel = {
-    ...makeModel(modelID, url.href.replace(/\/$/, "")),
+    ...makeModel(modelID, url.href.replace(/\/+$/, ""), contextWindow),
     reasoning: thinkingLevel !== "off",
   };
   const streamFn: StreamFn = (_model, context, options) => {
@@ -248,7 +228,7 @@ export function configuredModel(env = process.env): PiModel | undefined {
       ...options,
       apiKey,
       reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
-      maxTokens: Math.min(options?.maxTokens ?? 2048, 2048),
+      maxTokens: Math.min(options?.maxTokens ?? 2048, 6144),
     };
     if (api === "openai-responses")
       return streamResponses({ ...baseModel, api }, context, streamOptions);
@@ -262,7 +242,13 @@ export function configuredModel(env = process.env): PiModel | undefined {
 }
 
 export function configuredDotModels(env = process.env): ReadonlyMap<string, PiModel> {
-  const overrides: unknown = JSON.parse(env.PERSONAL_DOT_MODEL_OVERRIDES || "{}");
+  const raw = env.PERSONAL_DOT_MODEL_OVERRIDES?.trim();
+  let overrides: unknown;
+  try {
+    overrides = JSON.parse(raw || "{}");
+  } catch {
+    throw new Error("MODEL_OVERRIDES_INVALID");
+  }
   if (typeof overrides !== "object" || !overrides || Array.isArray(overrides))
     throw new Error("MODEL_OVERRIDES_INVALID");
   const models = new Map<string, PiModel>();

@@ -7,8 +7,8 @@ import { dots } from "../agents/index.js";
 import type { RunTracing } from "../infra/langfuse.js";
 import type { GroupTurn } from "../infra/group-turn.js";
 import type { ChatGroup, CustomDot, DotSettings, Operation, Task } from "../types.js";
-import { id } from "../utils.js";
-import type { OperationHandler } from "./operation.js";
+import { id, now } from "../utils.js";
+import { completeOperation, type OperationHandler } from "./operation.js";
 import { input, object, param, string } from "./request.js";
 
 export function registerAssistantRoutes(
@@ -40,19 +40,27 @@ export function registerAssistantRoutes(
       ownerId, status: task.status, topic: (task.title || task.prompt).slice(0, 350),
       recent: store.recentUserInputs(task.id).map((input) => input.slice(0, 250)),
       reply: task.receipt?.conclusion.slice(0, 500),
+      hasPendingReviewDraft: ownerId === "review" ? store.currentReviewDrafts(task.id).length > 0 : undefined,
     } : undefined;
-    const route = async (item?: Operation) => {
-      const turnID = id();
-      const decide = (provider?: PiModel) => routeGroupMessage(message, members, current, provider);
-      const result = tracing ? await tracing.route(turnID, group.id, model, decide) : { route: await decide(model) };
-      const response = { ...result.route, turnID };
-      return store.transaction(() => {
-        store.put<GroupTurn>("group_turn", { id: turnID, groupID: group.id, ...result });
-        if (item) store.put("operation", { ...item, state: "done", response });
-        return response;
-      });
+    const route = async (item: Operation) => {
+      const controller = new AbortController();
+      const abort = () => controller.abort(new Error("CLIENT_CLOSED"));
+      if (request.raw.destroyed) abort();
+      else request.raw.on("close", abort);
+      try {
+        const turnID = id();
+        const decide = (provider?: PiModel) => routeGroupMessage(message, members, current, provider, controller.signal);
+        const result = tracing ? await tracing.route(turnID, group.id, model, decide) : { route: await decide(model) };
+        const response = { ...result.route, turnID };
+        return completeOperation(store, item, () => {
+          store.put<GroupTurn>("group_turn", { id: turnID, groupID: group.id, createdAt: now(), ...result });
+          return response;
+        });
+      } finally {
+        request.raw.off("close", abort);
+      }
     };
-    return request.headers["idempotency-key"] === undefined ? route() : operation(request, undefined, "retryable", route);
+    return operation(request, undefined, "retryable", route);
   });
   app.post("/api/dots/:id/settings", async (request) => {
     const dotID = param(request);

@@ -26,15 +26,18 @@ export function estimateDeepSeekCost(
 ) {
   const rate = rates.get(model.id);
   if (!rate || URL.parse(model.baseUrl)?.origin !== "https://api.deepseek.com") return;
+  if (!Number.isFinite(startedAt.getTime())) return;
   const { input, output, cacheRead, cacheWrite } = usage;
+  const values = [input, output, cacheRead, cacheWrite];
+  if (values.some((value) => !Number.isFinite(value) || value < 0)) return;
   if (input + output + cacheRead + cacheWrite === 0) return;
 
   const china = new Date(startedAt.getTime() + 8 * 60 * 60 * 1000);
   const date = china.toISOString().slice(0, 10);
   const day = china.getUTCDay();
-  const hour = startedAt.getUTCHours();
+  const hour = china.getUTCHours();
   const weekday = day >= 1 && day <= 5;
-  const peakHour = (hour >= 1 && hour < 4) || (hour >= 6 && hour < 10);
+  const peakHour = (hour >= 9 && hour < 12) || (hour >= 14 && hour < 18);
   const holiday = holidays.some(([from, through]) => date >= from! && date <= through!);
   const peak = weekday && peakHour && !holiday;
   const multiplier = (peak ? 2 : 1) / 1_000_000;

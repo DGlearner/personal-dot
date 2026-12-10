@@ -46,29 +46,54 @@ export function withDeepSeekUsage(next: StreamFn): StreamFn {
       },
     });
     const stream = createAssistantMessageEventStream();
-    const measured = (usage: Usage): MeasuredUsage => ({
-      ...usage,
-      deepseekUsage: reported ?? null,
-      input: (reported?.input ?? 0) - (reported?.hit ?? 0),
-      output: reported?.output ?? 0,
-      totalTokens: reported?.total ?? 0,
-      cacheRead: reported?.hit ?? 0,
-      cacheWrite: 0,
-    });
+    const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+    const measured = (usage: Usage): MeasuredUsage => {
+      const hit = reported?.hit ?? (reported?.miss !== undefined ? Math.max(0, reported.input - reported.miss) : 0);
+      return {
+        ...usage,
+        deepseekUsage: reported ?? null,
+        input: Math.max(0, (reported?.input ?? 0) - hit),
+        output: reported?.output ?? 0,
+        totalTokens: reported?.total ?? 0,
+        cacheRead: hit,
+        cacheWrite: 0,
+        cost: zeroCost,
+      };
+    };
     void (async () => {
-      for await (const event of original) {
-        if (event.type === "done") {
-          stream.push({ ...event, message: { ...event.message, usage: measured(event.message.usage) } });
-          return;
-        } else if (event.type === "error") {
-          stream.push({ ...event, error: { ...event.error, usage: measured(event.error.usage) } });
-          return;
-        } else {
-          stream.push(event);
+      try {
+        for await (const event of original) {
+          if (event.type === "done") {
+            stream.push({ ...event, message: { ...event.message, usage: measured(event.message.usage) } });
+            return;
+          } else if (event.type === "error") {
+            stream.push({ ...event, error: { ...event.error, usage: measured(event.error.usage) } });
+            return;
+          } else {
+            stream.push(event);
+          }
         }
+        const message = await original.result();
+        stream.end({ ...message, usage: measured(message.usage) });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const emptyUsage: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: zeroCost };
+        stream.push({
+          type: "error",
+          reason: "error",
+          error: {
+            role: "assistant",
+            api: model.api,
+            provider: model.provider,
+            model: model.id,
+            content: [],
+            stopReason: "error",
+            errorMessage: message,
+            timestamp: Date.now(),
+            usage: measured(emptyUsage),
+          },
+        });
       }
-      const message = await original.result();
-      stream.end({ ...message, usage: measured(message.usage) });
     })();
     return stream;
   };

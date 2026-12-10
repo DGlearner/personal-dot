@@ -8,8 +8,7 @@ import type { Run, Task, TaskStatus } from "../types.js";
 import type { PiModel } from "./model.js";
 import { estimateDeepSeekCost } from "./deepseek-pricing.js";
 import { deepSeekUsage } from "./deepseek-usage.js";
-import type { TestRunner } from "./sandbox.js";
-import type { GroupTurn } from "./group-turn.js";
+import type { GroupTurn, SerializedSpanContext } from "./group-turn.js";
 
 type Metadata = Record<string, string | number | boolean | null | undefined>;
 const prefix = "langfuse.observation.";
@@ -52,12 +51,13 @@ export class RunTracing {
     type: "agent" | "tool" | "span",
     work: (span: Span) => Promise<T>,
     link?: SpanContext,
+    failureCode?: (error: unknown) => string,
   ): Promise<T> {
     const span = this.start(name, type, link);
     try {
       return await this.scope.run(span, () => work(span));
     } catch (error) {
-      errorStatus(span, "EXCEPTION");
+      errorStatus(span, failureCode?.(error) ?? "EXCEPTION");
       throw error;
     } finally {
       span.end();
@@ -68,10 +68,12 @@ export class RunTracing {
     return this.observe("personal-dot.group.route", "span", (span) => this.runs.run({ turnID }, async () => {
       span.setAttribute("session.id", groupID);
       metadata(span, { turn_id: turnID, group_id: groupID });
-      const provider = model && this.model(model, new AbortController().signal, () => ({ phase: "group_route" }));
+      const provider = model && this.model(model, undefined, () => ({ phase: "group_route" }));
       const route = await decide(provider);
       metadata(span, { status: route.action, owner_dot_id: "ownerId" in route ? route.ownerId : undefined });
-      return { route, parent: span.spanContext() };
+      const { traceId, spanId, traceFlags, isRemote } = span.spanContext();
+      const parent: SerializedSpanContext = { traceId, spanId, traceFlags, isRemote };
+      return { route, parent };
     }));
   }
 
@@ -120,10 +122,24 @@ export class RunTracing {
     return this.observe(name, "span", work);
   }
 
-  model(provider: PiModel, signal: AbortSignal, requestInfo: () => Metadata): PiModel {
+  resumePdf<T>(provider: PiModel, signal: AbortSignal, work: (provider: PiModel) => Promise<T>,
+    failureCode: (error: unknown) => string) {
+    return this.observe("personal-dot.resume.pdf", "span", async (span) => {
+      metadata(span, { dot_id: "resume", source: "provider" });
+      const result = await work(this.model(provider, signal, () => ({ phase: "resume_pdf_cleanup" })));
+      metadata(span, { status: "completed" });
+      return result;
+    }, undefined, failureCode);
+  }
+
+  model(provider: PiModel, signal: AbortSignal | undefined, requestInfo: () => Metadata): PiModel {
     return {
       ...provider,
       streamFn: async (model, context, options) => {
+        const effectiveSignal = signal && options?.signal
+          ? AbortSignal.any([signal, options.signal])
+          : signal ?? options?.signal;
+        effectiveSignal?.throwIfAborted();
         const startedAt = new Date();
         const span = this.start("model.generate", "generation");
         span.setAttribute(prefix + "model.name", model.id);
@@ -142,7 +158,7 @@ export class RunTracing {
         const end = () => {
           if (ended) return;
           ended = true;
-          signal.removeEventListener("abort", abort);
+          effectiveSignal?.removeEventListener("abort", abort);
           span.end();
         };
         const abort = () => {
@@ -150,8 +166,11 @@ export class RunTracing {
           span.setAttribute(prefix + "level", "WARNING");
           end();
         };
-        signal.addEventListener("abort", abort, { once: true });
-        if (signal.aborted) abort();
+        effectiveSignal?.addEventListener("abort", abort, { once: true });
+        if (effectiveSignal?.aborted) {
+          abort();
+          effectiveSignal.throwIfAborted();
+        }
 
         try {
           const stream = await provider.streamFn(model, context, options);
@@ -210,18 +229,6 @@ export class RunTracing {
     };
   }
 
-  sandbox(runner: TestRunner): TestRunner {
-    return {
-      run: (task, command, signal) => this.observe("sandbox." + command, "span", async (span) => {
-        const result = await runner.run(task, command, signal);
-        metadata(span, { status: result.status, exit_code: result.exitCode, test_run_id: result.runID });
-        if (result.status === "failed" || result.status === "unavailable")
-          errorStatus(span, "SANDBOX_" + result.status.toUpperCase());
-        return result;
-      }),
-    };
-  }
-
   close() {
     return this.provider.shutdown();
   }
@@ -237,7 +244,7 @@ export function langfuseConfiguration(env = process.env) {
       !(url.protocol === "https:" || (url.protocol === "http:" &&
         ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))))
     throw new Error("LANGFUSE_BASE_URL_INVALID");
-  return { publicKey, secretKey, baseUrl: url.href.replace(/\/$/, "") };
+  return { publicKey, secretKey, baseUrl: url.href.replace(/\/+$/, "") };
 }
 
 export function configuredTracing(env = process.env) {

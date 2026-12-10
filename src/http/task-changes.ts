@@ -28,15 +28,7 @@ export function registerTaskChangeRoutes(
       /(?:^|\/)(?:__tests__|tests?|specs?)\/|(?:^|\/)test_|[._-](?:test|spec)\.[^/]+$/i.test(path));
     return { diff, diffDigest: digest(diff), changedTestPaths };
   });
-  app.post("/api/tasks/:id/revalidate", async (request, reply) => {
-    input(request, none);
-    const taskID = param(request);
-    const run = await operation(request, taskID, false, (item) =>
-      runtime.start(store.task(taskID), undefined, item, true),
-    );
-    return reply.code(202).send(run);
-  });
-  for (const action of ["commit", "confirm"])
+  for (const action of ["commit", "confirm", "revalidate"])
     app.post("/api/tasks/:id/" + action, async () => { throw new Error("FORBIDDEN"); });
 
   app.post("/api/tasks/:id/release", async (request) => {

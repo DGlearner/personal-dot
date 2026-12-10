@@ -24,11 +24,12 @@ export function registerWebRoutes(
   );
   app.get("/assets/*", async (request, reply) => {
     const file = param(request, "*");
-    if (!/^(?:(?:core|view|js)\/(?:[\w-]+\/)*)?[\w-]+\.(?:js|css)$/.test(file))
+    if (!/^(?:(?:core|view)\/(?:[\w-]+\/)*)?[\w-]+\.(?:js|css)$/.test(file))
       throw new Error("NOT_FOUND");
     const type = file.endsWith(".css")
       ? "text/css; charset=utf-8"
       : "text/javascript; charset=utf-8";
+    reply.header("Cache-Control", "no-cache");
     if (file === "markdown.js") return reply.type(type).send(await readFile(markdownBundle));
 
     try {

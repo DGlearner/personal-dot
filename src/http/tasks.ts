@@ -84,19 +84,16 @@ export function registerTaskRoutes(
           ? null
           : store.require<Repository>("repository", args.repositoryID ?? "");
         const sha = repository && args.mode !== "resume"
-          ? await git.resolveCommit(
-              repository,
-              args.workspaceMode === "current" && args.mode === "edit" ? "HEAD" : args.ref ?? repository.defaultRef,
-            )
+          ? await git.resolveCommit(repository, args.ref ?? repository.defaultRef)
           : null;
         const permission = [
           ...new Set((args.allowedPaths ?? []).map((path) => repoPath(path))),
         ];
-        if (args.mode === "edit" && !permission.length)
-          throw new Error("PATH_FORBIDDEN");
-        if (args.mode !== "edit" && (args.workspaceMode || args.acceptance || args.verification))
+        if (args.workspaceMode || args.acceptance || args.verification)
           throw new Error("INVALID_INPUT");
-        if (args.workspaceMode === "current" && args.ref && args.ref !== "HEAD")
+        if (repository && (args.mode === "review" || args.mode === "chat"))
+          throw new Error("INVALID_INPUT");
+        if (args.ref && (args.mode === "review" || args.mode === "chat" || args.mode === "resume"))
           throw new Error("INVALID_INPUT");
         if (args.handoffFrom) {
           const source = store.task(args.handoffFrom);
@@ -153,8 +150,8 @@ export function registerTaskRoutes(
             experienceType: resumeInput.experienceType,
             projectName: resumeInput.projectName?.trim(),
             projectSummary: resumeInput.projectSummary?.trim(),
-            target: resumeInput.target,
-            contribution: resumeInput.contribution,
+            target: resumeInput.target.trim(),
+            contribution: resumeInput.contribution.trim(),
             period: resumeInput.period?.trim(),
             techStack: resumeInput.techStack?.map((item) => item.trim()),
           },
@@ -171,13 +168,6 @@ export function registerTaskRoutes(
           createdAt: now(),
           handoffFrom: args.handoffFrom,
           evidenceHandoff,
-          workspaceMode: args.mode === "edit" ? args.workspaceMode ?? "worktree" : undefined,
-          targetPath: args.workspaceMode === "current" ? repository?.path : undefined,
-          acceptance: args.acceptance,
-          verification: args.verification && {
-            ...args.verification,
-            inputs: args.verification.inputs?.map((path) => repoPath(path, true)),
-          },
         };
         const tracked = { ...pending, resource: task.id };
         return completeOperation(store, tracked, () => {
@@ -287,11 +277,17 @@ export function registerTaskRoutes(
             !args.answer || args.sourceOnly || args.reviewDraftRunID || args.resumeQuestionnaire ||
             args.autoClaim || args.mentions || args.mentionRepositoryID)
           throw new Error("INVALID_INPUT");
+        const startable = ["created", "awaiting_user", "failed", "cancelled"].includes(task.status) ||
+          (!!args.answer && task.status === "completed");
+        if (runtime.running(taskID) || !startable) throw new Error("TASK_NOT_STARTABLE");
         const selection = args.repositorySelection;
         const repository = store.require<Repository>("repository", selection.repositoryID);
-        const baseCommitSha = await git.resolveCommit(repository, selection.ref ?? repository.defaultRef);
         const readScope = selection.readScope ? repoReadPath(selection.readScope, true) : undefined;
-        return runtime.start({ ...task, repositoryID: repository.id, baseCommitSha, readScope }, args.answer, item);
+        const baseCommitSha = await git.resolveCommit(repository, selection.ref ?? repository.defaultRef);
+        const latest = store.task(taskID);
+        if (latest.repositoryID || latest.baseCommitSha || latest.activeRepositorySource)
+          throw new Error("INVALID_INPUT");
+        return runtime.start({ ...latest, repositoryID: repository.id, baseCommitSha, readScope }, { answer: args.answer, operation: item });
       }
       if (args.autoClaim || args.mentions || args.mentionRepositoryID) {
         const group = task.groupID ? store.require<ChatGroup>("chat_group", task.groupID) : undefined;
@@ -312,8 +308,11 @@ export function registerTaskRoutes(
             return completeOperation(store, item, () => store.require<Run>("run", boundRunID));
           }
         }
-        return runtime.start(task, args.answer, item, false, undefined, undefined, undefined, undefined,
-          { members: args.mentions ?? [], repository, autoClaim: args.autoClaim, turn });
+        return runtime.start(task, {
+          answer: args.answer,
+          operation: item,
+          mentions: { members: args.mentions ?? [], repository, autoClaim: args.autoClaim, turn },
+        });
       }
       if (args.reviewDraftRunID) {
         if (task.mode !== "review" || !args.answer || args.sourceOnly || args.resumeQuestionnaire ||
@@ -322,7 +321,7 @@ export function registerTaskRoutes(
         if (!store.currentReviewDrafts(taskID).some(({ id }) => id === args.reviewDraftRunID))
           throw new Error(store.reviewCandidates(taskID).some(({ id }) => id === args.reviewDraftRunID)
             ? "REVIEW_DRAFT_STALE" : "NOT_FOUND");
-        return runtime.start(task, args.answer, item, false, undefined, args.reviewDraftRunID);
+        return runtime.start(task, { answer: args.answer, operation: item, reviewDraftRunID: args.reviewDraftRunID });
       }
       if (args.sourceOnly) {
         const scope = repoReadPath(args.sourceOnly, true);
@@ -331,15 +330,15 @@ export function registerTaskRoutes(
         if (task.mode !== "inspect" || !(active?.repositoryID ?? task.repositoryID) || !args.answer || args.resumeQuestionnaire ||
             scope === "." || (parent !== "." && scope !== parent && !scope.startsWith(parent + "/")))
           throw new Error("INVALID_INPUT");
-        return runtime.start(task, args.answer, item, false, scope);
+        return runtime.start(task, { answer: args.answer, operation: item, sourceOnly: scope });
       }
       const questionnaire = args.resumeQuestionnaire;
-      if (!questionnaire) return runtime.start(task, args.answer, item);
+      if (!questionnaire) return runtime.start(task, { answer: args.answer, operation: item });
       if (task.mode !== "resume" || task.status !== "awaiting_user" ||
           task.runID !== questionnaire.runID || task.receipt?.runID !== questionnaire.runID ||
           !task.receipt.resumeQuestionnaire)
         throw new Error("TASK_NOT_STARTABLE");
-      return runtime.start({ ...task, resumeInput: questionnaire.fields }, undefined, item);
+      return runtime.start({ ...task, resumeInput: questionnaire.fields }, { operation: item });
     });
     return reply.code(202).send(run);
   });

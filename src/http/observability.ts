@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import type { LangfuseReader } from "../infra/langfuse-reader.js";
+import { dashboardWindows, type LangfuseReader } from "../infra/langfuse-reader.js";
 import type { Store } from "../infra/db.js";
 import type { GroupTurn } from "../infra/group-turn.js";
 import type { ChatGroup, CustomDot, DotSettings, Task } from "../types.js";
@@ -27,13 +27,24 @@ function groupTimeline(store: Store, taskID: string, runID: string) {
 }
 
 export function registerObservabilityRoutes(app: FastifyInstance, store: Store, reader?: LangfuseReader) {
-  app.get("/api/observability/dashboard", async (_request, reply) => {
+  app.get<{ Querystring: { days?: string } }>("/api/observability/dashboard", async (request, reply) => {
     reply.header("Cache-Control", "no-store");
-    const dashboard = reader ? await reader.dashboard() : { runs: [], observations: [], truncated: false };
+    const days = dashboardWindows.find((value) => String(value) === (request.query.days ?? "7"));
+    if (!days) throw new Error("INVALID_INPUT");
+    const end = Date.now();
+    const dashboard = reader ? await reader.dashboard(days) : {
+      window: { days, from: new Date(end - days * 86_400_000).toISOString(), to: new Date(end).toISOString() },
+      runs: [], observations: [], truncated: false, rootsTruncated: false, childrenTruncated: false,
+    };
     const names = <T extends { id: string; name: string }>(kind: string) =>
       store.list<T>(kind).map(({ id, name }) => [id, name]);
+    const taskCache = new Map<string, Task | undefined>();
+    const getTask = (taskID: string) => {
+      if (!taskCache.has(taskID)) taskCache.set(taskID, store.get<Task>("task", taskID));
+      return taskCache.get(taskID);
+    };
     const resolveOwner = (item: (typeof dashboard.runs)[number]) => {
-      const task = item.taskID && store.get<Task>("task", item.taskID);
+      const task = item.taskID ? getTask(item.taskID) : undefined;
       return task ? { ...item, dotID: task.customDotID ?? task.dotID, groupID: item.groupID ?? task.groupID } : item;
     };
     return {

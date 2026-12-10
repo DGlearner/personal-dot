@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { Type } from "typebox";
 import type { Store } from "../infra/db.js";
-import type { ProjectMemory, Repository, ResumeMemory, ReviewMemory } from "../types.js";
+import type { ProjectMemory, Repository, ResumeMemory, ResumePdfMemory, ReviewMemory } from "../types.js";
 import { saveReviewMemory } from "../agents/interview-review/memory.js";
 import { withInterviewReviewFormat } from "../agents/interview-review/format-review.js";
 import { editResumeMemory, resumeMemoryWithVerification } from "../agents/resume/memory.js";
@@ -9,13 +9,14 @@ import { now } from "../utils.js";
 import type { OperationHandler } from "./operation.js";
 import { input, object, param, string } from "./request.js";
 
+const isoDatePattern = "^\\d{4}-\\d{2}-\\d{2}$";
 const resumeEditor = {
   title: string(160),
-  resumeDate: Type.String({ pattern: "^\\d{4}-\\d{2}-\\d{2}$" }),
+  resumeDate: Type.String({ pattern: isoDatePattern }),
   content: string(16000),
 };
 
-function validateResumeDate(value: string) {
+function validateIsoDate(value: string) {
   const date = new Date(value + "T00:00:00Z");
   if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== value)
     throw new Error("INVALID_INPUT");
@@ -30,6 +31,7 @@ export function registerWorkspaceMemoryRoutes(
     reply.header("Cache-Control", "no-store");
     return {
       saved: store.list<ResumeMemory>("workspace_resume").map(resumeMemoryWithVerification),
+      pdfs: store.list<ResumePdfMemory>("workspace_resume_pdf"),
     };
   });
 
@@ -44,7 +46,7 @@ export function registerWorkspaceMemoryRoutes(
       resumeDate: Type.Optional(resumeEditor.resumeDate),
       content: Type.Optional(resumeEditor.content),
     }));
-    if (resumeDate) validateResumeDate(resumeDate);
+    if (resumeDate) validateIsoDate(resumeDate);
     const runID = param(request);
     return operation(request, "workspace_resume/" + runID, false, () => {
       const task = store.task(taskID);
@@ -70,7 +72,7 @@ export function registerWorkspaceMemoryRoutes(
         text: string(500),
       }), { minItems: 1, maxItems: 4 })),
     }));
-    validateResumeDate(resumeDate);
+    validateIsoDate(resumeDate);
     if (content !== undefined && highlightEdits !== undefined) throw new Error("INVALID_INPUT");
     const runID = param(request);
     return operation(request, "workspace_resume/" + runID, false, () => {
@@ -149,15 +151,11 @@ export function registerWorkspaceMemoryRoutes(
       object({
         taskID: string(64),
         title: string(160),
-        interviewDate: Type.Optional(Type.String({ pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" })),
+        interviewDate: Type.Optional(Type.String({ pattern: isoDatePattern })),
         notes: Type.Optional(Type.String({ maxLength: 2000 })),
       }),
     );
-    if (interviewDate) {
-      const date = new Date(interviewDate + "T00:00:00Z");
-      if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== interviewDate)
-        throw new Error("INVALID_INPUT");
-    }
+    if (interviewDate) validateIsoDate(interviewDate);
     const runID = param(request);
     return operation(request, "workspace_review/" + runID, false, () => {
       const existing = store.get<ReviewMemory>("workspace_review", runID);

@@ -33,7 +33,7 @@ const docker = promisify(execFile);
 export class SandboxManager implements TestRunner {
   constructor(
     private readonly git: GitWorkspace,
-    private readonly image = process.env.PERSONAL_DOT_TEST_IMAGE ??
+    private readonly image = process.env.PERSONAL_DOT_TEST_IMAGE?.trim() ||
       "node@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f",
   ) {}
 
@@ -51,6 +51,13 @@ export class SandboxManager implements TestRunner {
     const verification = task.verification ?? {
       image: this.image, executable: "node", args: ["--test", "--test-reporter=tap"], timeoutSeconds: 60,
     };
+    if (
+      !/^(?:\/[a-zA-Z0-9_.-]+)*\/?[a-zA-Z][a-zA-Z0-9_.-]*$/.test(verification.executable) ||
+      verification.args.some((arg) => /[\x00\r\n]/.test(arg)) ||
+      !Number.isInteger(verification.timeoutSeconds) ||
+      verification.timeoutSeconds < 1 || verification.timeoutSeconds > 120
+    )
+      throw new Error("INVALID_INPUT");
     let snapshotDigest: string | undefined;
     const result = (
       status: SandboxResult["status"],
@@ -70,7 +77,7 @@ export class SandboxManager implements TestRunner {
       snapshotDigest,
     });
     if (
-      !/^[a-zA-Z0-9./:_-]+@sha256:[a-f0-9]{64}$/.test(verification.image)
+      !/^[a-zA-Z0-9][a-zA-Z0-9./:_-]*@sha256:[a-f0-9]{64}$/.test(verification.image)
     )
       return result(
         "unavailable",
@@ -108,7 +115,7 @@ export class SandboxManager implements TestRunner {
       if (digest(await this.git.diff(task)) !== diffDigest ||
           await this.git.verificationSnapshot(task, signal) !== snapshotDigest)
         throw new Error("PATCH_CONFLICT");
-      if (staging.includes(",")) throw new Error("SANDBOX_PATH_INVALID");
+      if (/[,\r\n\0]/.test(staging)) throw new Error("SANDBOX_PATH_INVALID");
       const args = [
         "run",
         "--rm",
@@ -158,20 +165,27 @@ export class SandboxManager implements TestRunner {
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
       });
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
       let output = "";
-      child.stdout.on("data", (data: Buffer) => {
-        output = (output + data.toString()).slice(-12_000);
+      child.stdout.on("data", (data: string) => {
+        output = (output + data).slice(-12_000);
       });
-      child.stderr.on("data", (data: Buffer) => {
-        output = (output + data.toString()).slice(-12_000);
+      child.stderr.on("data", (data: string) => {
+        output = (output + data).slice(-12_000);
       });
+      let aborted = false;
       let cleanup: Promise<unknown> | undefined;
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
+      const removeContainer = () => docker("docker", ["rm", "-f", name], {
+        windowsHide: true,
+        timeout: 8_000,
+      }).catch(() => {});
       const kill = () => {
+        aborted = true;
         child.kill();
-        cleanup = docker("docker", ["rm", "-f", name], {
-          windowsHide: true,
-          timeout: 8_000,
-        }).catch(() => {});
+        killTimer = setTimeout(() => { child.kill("SIGKILL"); }, 3_000).unref();
+        cleanup = removeContainer();
       };
       stop.addEventListener("abort", kill, { once: true });
       try {
@@ -179,7 +193,9 @@ export class SandboxManager implements TestRunner {
           child.once("error", () => done(125));
           child.once("close", done);
         });
+        clearTimeout(killTimer);
         await cleanup;
+        if (aborted) await removeContainer();
         if (signal.aborted) return result("cancelled", code, output);
         if (timed.aborted) return result("failed", 124, output);
         if (code === 0 && !task.verification && !/^# tests [1-9]\d*\s*$/m.test(output))
@@ -190,10 +206,11 @@ export class SandboxManager implements TestRunner {
           output,
         );
       } finally {
+        clearTimeout(killTimer);
         stop.removeEventListener("abort", kill);
       }
     } finally {
-      await rm(staging, { recursive: true, force: true });
+      await rm(staging, { recursive: true, force: true, maxRetries: 5 }).catch(() => {});
     }
   }
 }
