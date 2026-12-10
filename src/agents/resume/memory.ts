@@ -19,8 +19,7 @@ function draftText(draft: ResumeDraft) {
 }
 
 function withoutHighlightEvidence(draft: ResumeDraft): ResumeDraft {
-  if ("period" in draft) return { ...draft, highlights: draft.highlights.map((item) => ({ ...item, evidenceIDs: [] })) };
-  return { ...draft, highlights: draft.highlights.map((item) => ({ ...item, evidenceIDs: [] })) };
+  return { ...draft, highlights: draft.highlights.map((item) => ({ ...item, evidenceIDs: [] })) } as ResumeDraft;
 }
 
 export function resumeMemoryWithVerification(entry: ResumeMemory): ResumeMemory {
@@ -59,17 +58,19 @@ export function editResumeMemory(
   if (saved.verification?.status === "needs_review") throw new Error("INVALID_INPUT");
   if (!("period" in original.draft) || !("period" in saved.draft)) throw new Error("INVALID_INPUT");
   const changes = new Map(edit.highlightEdits.map(({ index, text }) => [index, normalize(text)]));
-  if (changes.size !== edit.highlightEdits.length || [...changes.keys()].some((index) => index >= saved.draft.highlights.length))
+  if (changes.size !== edit.highlightEdits.length ||
+      [...changes.entries()].some(([index, text]) =>
+        !Number.isInteger(index) || index < 0 || index >= saved.draft.highlights.length || !text))
     throw new Error("INVALID_INPUT");
   const highlights = saved.draft.highlights.map((highlight, index) => {
     const text = changes.get(index) ?? highlight.text;
     const initial = original.draft.highlights[index]!;
-    return { ...highlight, text, evidenceIDs: text === initial.text ? initial.evidenceIDs : [] };
+    return { ...highlight, text, evidenceIDs: normalize(text) === normalize(initial.text) ? initial.evidenceIDs : [] };
   });
   const draft = { ...saved.draft, highlights };
   const verification = highlights.map((highlight, index) => ({
     index,
-    status: highlight.text === original.draft.highlights[index]!.text ? "original" as const : "needs_review" as const,
+    status: normalize(highlight.text) === normalize(original.draft.highlights[index]!.text) ? "original" as const : "needs_review" as const,
     evidenceIDs: highlight.evidenceIDs,
   }));
   const ids = new Set(highlights.flatMap(({ evidenceIDs }) => evidenceIDs));

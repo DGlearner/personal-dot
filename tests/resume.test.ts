@@ -1,4 +1,4 @@
-import { createAssistantMessageEventStream, getCurrentTools, type ToolCall } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, type ToolCall } from "@earendil-works/pi-ai";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -244,6 +244,13 @@ test("project conversation and writing advice leave resume tools off until a dra
       const raw = typeof last.content === "string" ? last.content :
         last.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("");
       const input = JSON.parse(raw);
+      const preflight = input.question.includes("面试预答");
+      assert.equal(getCurrentSystemPrompt(context.messages).includes("# 简历面试预答"), preflight);
+      if (preflight) {
+        assert.equal(input.interviewPrepMaterial.resume.highlights[2].text, "补齐分页用例");
+        assert.equal(input.interviewPrepMaterial.confirmed.contribution, userQuote);
+        assert.equal(input.resumeMaterial, undefined);
+      }
       const name = names[0];
       const stream = createAssistantMessageEventStream();
       const reason = name ? "toolUse" : "stop";
@@ -268,7 +275,7 @@ test("project conversation and writing advice leave resume tools off until a dra
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
         content: name
           ? [{ type: "toolCall", id: "write", name, arguments: argumentsByTool }]
-          : [{ type: "text", text: "可以围绕具体问题和已验证的结果组织材料。" }],
+          : [{ type: "text", text: preflight ? "预答：分页效果的验证口径是什么？" : "可以围绕具体问题和已验证的结果组织材料。" }],
       } });
       return stream;
     },
@@ -301,7 +308,10 @@ test("project conversation and writing advice leave resume tools off until a dra
     assert.equal(draft.resume?.highlights[2].text, "补充了工单分页用例");
     const revised = await run({ answer: "第三条再短一点" });
     assert.equal(revised.resume?.highlights[2].text, "补齐分页用例");
-    assert.deepEqual(seen, [[], [], ["request_resume_questionnaire"], ["record_resume"], ["record_resume"]]);
+    const prep = await run({ answer: "基于当前简历条目，帮我做面试预答。" });
+    assert.match(prep.conclusion, /分页效果的验证口径/);
+    assert.equal(prep.resume, undefined);
+    assert.deepEqual(seen, [[], [], ["request_resume_questionnaire"], ["record_resume"], ["record_resume"], []]);
   } finally {
     await app.close();
     store.close();

@@ -1,17 +1,30 @@
 import { existsSync, readFileSync } from "node:fs";
 import { Type } from "typebox";
 import { awaitingInput, type DotDefinition, type PreparedDot, type RunOutcome } from "../definition.js";
+import type { Store } from "../../infra/db.js";
 import type { ChatGroup, ProjectMemory, Receipt, Repository, ResumeDraft, ResumeQuestionnaireSeed } from "../../types.js";
 import { object, string, tool } from "../../tools/tool.js";
 import { shortenHighlight } from "./revision.js";
+import { resumeStructureInstructions, resumeStructureSkill } from "./structure.js";
 
 const projectEntrySkill = { id: "resume-project-entry", name: "简历项目条目" };
-const skillPath = "skills/" + projectEntrySkill.id + "/SKILL.md";
-const sourceSkill = new URL("./" + skillPath, import.meta.url);
-const checkoutSkill = new URL("../../../../src/agents/resume/" + skillPath, import.meta.url);
-const instructions = readFileSync(existsSync(sourceSkill) ? sourceSkill : checkoutSkill, "utf8")
-  .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "")
-  .trim();
+const interviewPrepSkill = { id: "resume-interview-prep", name: "简历面试预答" };
+
+function readSkill(id: string) {
+  const path = "skills/" + id + "/SKILL.md";
+  const source = new URL("./" + path, import.meta.url);
+  const checkout = new URL("../../../../src/agents/resume/" + path, import.meta.url);
+  return readFileSync(existsSync(source) ? source : checkout, "utf8")
+    .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "")
+    .trim();
+}
+
+const instructions = readSkill(projectEntrySkill.id);
+const interviewPrepInstructions = readSkill(interviewPrepSkill.id);
+
+function requestsInterviewPrep(message: string) {
+  return /面试(?:前.{0,8})?(?:预答|自检|备答)|面试官.{0,12}(?:怎么问|会问|可能问|会追问)|(?:根据|基于|针对).{0,24}(?:简历|条目|项目经历|亮点).{0,16}(?:面试|追问)|(?:准备|预测|给我|列出).{0,10}(?:面试问题|面试追问)/.test(message);
+}
 
 function requestsResumeDraft(message: string, hasMaterial: boolean) {
   const action = "(?:生成|写|写一段|起草|改写|重写|润色|整理|修改|更新)";
@@ -46,10 +59,11 @@ function answerNormally(runID: string, question: string, collaborationInstructio
 }
 
 export const resume: DotDefinition = {
+  budgetProfile: "standard",
   capabilities: {
     description: "根据项目资料和本人贡献起草简历。",
     builtIn: ["贡献引用核对"],
-    skills: [projectEntrySkill],
+    skills: [projectEntrySkill, interviewPrepSkill, resumeStructureSkill],
   },
   systemPrompt: "你是简历 Dot。普通问候和功能咨询直接回答。用户明确提出撰写简历项目经历，且还没有提供 resumeMaterial 时，调用 request_resume_questionnaire。收到问卷资料时生成项目条目。resumeMaterial 中包含用户确认的贡献和项目资料。",
   prepare({ task, run, store, answer }): ResumePreparation | RunOutcome {
@@ -62,12 +76,31 @@ export const resume: DotDefinition = {
     const collaborationInstructions = (group?.memberIDs.includes("resume") && group.memberIDs.includes("zhuma")
       ? "\n本轮提供 ask_dot 时，用户询问某个项目的亮点，优先请筑码用项目名查找和核实。无匹配或有多个候选时，请用户补充仓库位置或确认。可以向同群复盘 Dot 请求预测追问，再请筑码依据上次的 requestID 核实。只使用已证实的行为，个人贡献与指标以用户确认的资料为准。"
       : "") + participantSourceInstructions;
-    const userInputs = task.status === "created" || task.collaboration ? [] : store.recentUserInputs(task.id);
+    const userInputs = task.status === "created" || task.collaboration ? [] : store.recentUserInputs(task.id, 30);
     const previous = userInputs.at(-1);
     const message = (answer ?? previous ?? task.prompt).trim();
     const submittedQuestionnaire = !!task.resumeInput && !answer && !!task.receipt?.resumeQuestionnaire;
     const startsWithMaterial = !!task.resumeInput && !answer && task.status === "created";
     const source = task.evidenceHandoff;
+    if (!task.collaboration && /(?:结构化|提取|识别|按模板整理).{0,12}(?:简历|教育经历)|(?:简历|整份简历).{0,12}(?:结构化|按模板整理|提取信息)/s.test(message)) {
+      return {
+        ...answerNormally(run.id, message, ""),
+        systemInstructions: resumeStructureInstructions + "\n根据用户提供的简历内容按栏目输出可读的模板。缺少简历正文时，请先让用户粘贴或上传。" + participantSourceInstructions,
+      };
+    }
+    if (!task.collaboration && requestsInterviewPrep(message)) {
+      return {
+        ...answerNormally(run.id, message, ""),
+        systemInstructions: interviewPrepInstructions + participantSourceInstructions,
+        promptContext: {
+          interviewPrepMaterial: {
+            resume: store.latestResumeDraft(task.id),
+            confirmed: task.resumeInput,
+            projectEvidence: source,
+          },
+        },
+      };
+    }
     if (!task.resumeInput && source?.repository) {
       const gap = "请填写你在这个项目中亲自完成的部分和目标岗位。";
       return awaitingInput({
@@ -117,10 +150,9 @@ export const resume: DotDefinition = {
           gaps: [],
           resumeQuestionnaire: questionnaire,
         }),
-        complete: (receipt) => ({
-          status: questionnaire ? "awaiting_user" : "completed",
-          receipt,
-        }),
+        complete: (receipt) => questionnaire
+          ? awaitingInput(receipt, "请填写项目资料问卷。", "USER_REQUIRED")
+          : { status: "completed", receipt },
       };
     }
     const {
@@ -137,15 +169,11 @@ export const resume: DotDefinition = {
     const shortMatch = message.match(shortenHighlight);
     const shorten = !!shortMatch;
     const highlightIndex = shortMatch ? Math.max("一二三四".indexOf(shortMatch[1]!), "1234".indexOf(shortMatch[1]!)) : -1;
-    const previousDraftRow = shorten ? store.db.prepare(
-      "SELECT json_extract(data, '$.data.receipt.resume') AS draft FROM timeline " +
-      "WHERE task = ? AND json_extract(data, '$.type') = 'run_stopped' " +
-      "AND json_extract(data, '$.data.status') = 'completed' " +
-      "AND json_type(data, '$.data.receipt.resume') = 'object' ORDER BY seq DESC LIMIT 1",
-    ).get(task.id) : undefined;
-    const previousDraft = typeof previousDraftRow?.draft === "string"
-      ? JSON.parse(previousDraftRow.draft) as ResumeDraft
-      : undefined;
+    const previousDraft = shorten ? store.latestResumeDraft(task.id) : undefined;
+    if (previousDraft && !previousDraft.highlights[highlightIndex]) {
+      const gap = `当前简历条目只有 ${previousDraft.highlights.length} 条亮点，请指定第 1 到第 ${previousDraft.highlights.length} 条。`;
+      return awaitingInput({ runID: run.id, conclusion: gap, citations: [], gaps: [] }, gap, "USER_REQUIRED");
+    }
     const contributionSources = [confirmed, ...previousDraft?.highlights.map(({ contributionQuote }) => contributionQuote) ?? [],
       shorten || (task.collaboration && task.collaboration.from !== "user") ? undefined : answer]
       .filter((text): text is string => !!text);
