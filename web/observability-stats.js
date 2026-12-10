@@ -2,7 +2,7 @@ export const failed = (item) =>
   item.level === "ERROR" || item.status === "failed" || item.status === "unavailable";
 
 const usageTotals = () => ({
-  tokens: 0, cached: 0, input: 0, measured: false, reported: 0, missing: 0, cost: 0, priced: 0,
+  tokens: 0, cached: 0, input: 0, measured: false, reported: 0, missing: 0,
 });
 
 export function summarizeRuns(runs, observations, truncated = false) {
@@ -18,7 +18,7 @@ export function summarizeRuns(runs, observations, truncated = false) {
     const touchedDots = new Set();
     const main = run.turnID && [...items.values()].find((item) =>
       item.turnID === run.turnID && item.runID && item.rootRunID === item.runID && item.type?.toUpperCase() === "AGENT");
-    const dotID = main?.dotID ?? run.dotID ?? run.routeOwnerID ?? run.name.split(".")[1];
+    const dotID = main?.dotID ?? run.dotID ?? run.routeOwnerID ?? (run.name ?? "").split(".")[1] ?? "unknown";
     function touch(map, key) {
       if (!map.has(key)) map.set(key, { ...usageTotals(), traces: new Set() });
       const summary = map.get(key);
@@ -50,10 +50,6 @@ export function summarizeRuns(runs, observations, truncated = false) {
       if (requests.has(request)) continue;
       requests.add(request);
       for (const stats of [totals, dot, group].filter(Boolean)) {
-        if (typeof item.cost === "number") {
-          stats.cost += item.cost;
-          stats.priced++;
-        }
         if (typeof item.tokens === "number") {
           stats.tokens += item.tokens;
           stats.reported++;

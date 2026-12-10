@@ -5,7 +5,7 @@ export function dotPath(dotID, taskID) {
 }
 
 export function parseDotPath(path) {
-  const match = path.match(/^\/dot\/([\w-]+)(?:\/([a-f\d-]+))?\/?$/);
+  const match = path.match(/^\/dot\/([\w-]+)(?:\/([a-f\d-]+))?\/?$/i);
   if (!match) return;
   const [, slug, taskID] = match;
   return { dotID: slug === "mianshi" ? "review" : slug, taskID };

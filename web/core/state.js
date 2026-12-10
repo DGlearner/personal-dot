@@ -13,8 +13,8 @@ export const state = {
   task: null,
   cursor: 0,
   stream: null,
-  handoff: null,
   evidenceFrom: null,
+  resumeSource: null,
   generation: 0,
   pending: false,
 };
@@ -48,7 +48,7 @@ export const toolLabels = {
   ask_dot: "询问群成员",
 };
 export const errors = {
-  REVIEW_STALE: "差异或测试回执已改变，请重新核对。",
+  REVIEW_DRAFT_STALE: "这个草稿版本已有更新，请刷新工作区并选择最新版本。",
   REQUEST_FAILED: "请求失败，请检查仓库路径或服务。",
   OPERATION_UNKNOWN: "上次操作结果待核对。",
   PATH_FORBIDDEN: "请选择仓库内允许的相对路径。",

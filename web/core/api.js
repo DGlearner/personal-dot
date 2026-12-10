@@ -14,10 +14,16 @@ export async function api(path, payload, key = payload === undefined ? undefined
           body: JSON.stringify(payload),
         },
   );
-  const data = await response.json();
-  if (!response.ok) {
-    const error = new Error(errors[data.error] ?? data.error ?? "请求失败");
-    error.code = data.error;
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+  if (!response.ok || data === null) {
+    const code = data?.error;
+    const error = new Error(errors[code] ?? code ?? "请求失败");
+    error.code = code;
     error.status = response.status;
     throw error;
   }

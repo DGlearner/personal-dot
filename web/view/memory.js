@@ -3,10 +3,12 @@ import { submitAction } from "../core/actions.js";
 import { $, button, dotIcon, element, perform, setPage, showDialog } from "../core/dom.js";
 import { state } from "../core/state.js";
 import { registerRepository } from "./bootstrap.js";
-import { appendInterviewBreakdown, appendResumeText, openInterviewSave, openResumeSave, renderMarkdown, resumeDateFor } from "./messages.js";
+import { appendInterviewBreakdown, appendResumeContent, appendResumeText, openInterviewSave, openResumeSave, renderMarkdown, resumeDateFor } from "./messages.js";
 import { openTask } from "./task.js";
+import { closeTaskStream } from "./stream.js";
 
 let workspaceRequest = 0;
+let memoriesDialogVersion = 0;
 
 const workspaceKinds = {
   project: "项目简介",
@@ -14,6 +16,7 @@ const workspaceKinds = {
   saved: "已收录面经",
   candidate: "整理中的面经",
   resume: "简历草稿",
+  resumePdf: "PDF 简历版本",
 };
 
 function resumeVerificationLabel(entry) {
@@ -23,9 +26,14 @@ function resumeVerificationLabel(entry) {
 }
 
 function workspaceEntries(dotID, data) {
-  if (dotID === "resume") return data.saved.map((entry) => ({
-    ...entry, kind: "resume", preview: resumeDateFor(entry) + " · " + entry.draft.target,
-  }));
+  if (dotID === "resume") return [
+    ...data.saved.map((entry) => ({
+      ...entry, kind: "resume", preview: resumeDateFor(entry) + " · " + entry.draft.target,
+    })),
+    ...(data.pdfs ?? []).map((entry) => ({
+      ...entry, kind: "resumePdf", preview: resumeDateFor(entry) + " · " + entry.fileName,
+    })),
+  ].sort((a, b) => b.savedAt.localeCompare(a.savedAt));
   if (dotID === "zhuma") {
     return data.projects.map(({ repository, memory }) => ({
       id: repository.id,
@@ -81,7 +89,7 @@ function renderProjectDetail(panel, entry, drafts, onSaved) {
       save.disabled = true;
       status.textContent = "";
       try {
-        const saved = await submitAction("/api/workspace-memory/zhuma/" + entry.id, { summary: submitted });
+        const saved = await submitAction("/api/workspace-memory/zhuma/" + encodeURIComponent(entry.id), { summary: submitted });
         if (drafts.get(entry.id) === submitted) drafts.delete(entry.id);
         if (summary.value === submitted) summary.value = saved.summary;
         status.textContent = "已保存 · " + memoryDate(saved.updatedAt);
@@ -126,7 +134,7 @@ function editReviewTitle(entry, onRenamed) {
       field.focus();
       throw new Error("请输入面经标题。");
     }
-    const saved = await submitAction("/api/workspace-memory/review/" + entry.id + "/title", {
+    const saved = await submitAction("/api/workspace-memory/review/" + encodeURIComponent(entry.id) + "/title", {
       taskID: entry.taskID, title,
     });
     onRenamed(saved.title);
@@ -178,7 +186,7 @@ function renderReviewDetail(panel, entry, { onSaved, onDismissed, onRenamed }) {
           instruction.focus();
           throw new Error("请输入修改要求。");
         }
-        await submitAction("/api/tasks/" + entry.taskID + "/runs", {
+        await submitAction("/api/tasks/" + encodeURIComponent(entry.taskID) + "/runs", {
           answer: "修改第 " + group.value + " 组：" + text,
           reviewDraftRunID: entry.id,
         });
@@ -186,17 +194,23 @@ function renderReviewDetail(panel, entry, { onSaved, onDismissed, onRenamed }) {
       }, "提交修订");
       instruction.focus();
     }, "memory-button"));
-    actions.append(button("继续补充", async () => {
-      await submitAction("/api/tasks/" + entry.taskID + "/runs", { answer: "补充面经", reviewDraftRunID: entry.id });
-      await openTask(entry.taskID);
-    }, "memory-button"));
+    const supplement = button("继续补充", async () => {
+      supplement.disabled = true;
+      try {
+        await submitAction("/api/tasks/" + encodeURIComponent(entry.taskID) + "/runs", { answer: "补充面经", reviewDraftRunID: entry.id });
+        await openTask(entry.taskID);
+      } finally {
+        supplement.disabled = false;
+      }
+    }, "memory-button");
+    actions.append(supplement);
   }
   actions.append(button("查看原会话", () => openTask(entry.taskID), "memory-button"));
   if (entry.kind === "candidate") {
     const dismiss = button("剔除", async () => {
       dismiss.disabled = true;
       try {
-        await api("/api/workspace-memory/review/" + entry.id + "/dismiss", { taskID: entry.taskID });
+        await api("/api/workspace-memory/review/" + encodeURIComponent(entry.id) + "/dismiss", { taskID: entry.taskID });
         onDismissed();
       } finally {
         dismiss.disabled = false;
@@ -213,6 +227,7 @@ function renderReviewDetail(panel, entry, { onSaved, onDismissed, onRenamed }) {
 export async function openWorkspaceMemory(dotID = state.dot, { selectedID, filter = "all", query = "", pushHistory = false } = {}) {
   if (!["zhuma", "review", "resume"].includes(dotID)) dotID = $("workspace-select").value;
   const request = ++workspaceRequest;
+  closeTaskStream();
   const generation = state.generation;
   const list = $("workspace-items");
   const detail = $("workspace-detail");
@@ -225,11 +240,14 @@ export async function openWorkspaceMemory(dotID = state.dot, { selectedID, filte
     history[method]({ workspaceMemory: { selectedID, filter, query: search.value } }, "", "/" + workspaceHash);
   };
   setPage("memory");
+  $("workspace-memory").dataset.sessionDot = dotID;
   $("workspace-select").value = dotID;
   $("workspace-dot-badge").replaceChildren(dotIcon(dotID));
   $("workspace-feedback").textContent = "";
   register.hidden = dotID !== "zhuma";
-  register.onclick = () => registerRepository(() => openWorkspaceMemory("zhuma"));
+  register.onclick = () => registerRepository(() => {
+    if (current()) return openWorkspaceMemory("zhuma");
+  });
   search.value = query;
   rememberWorkspace(pushHistory);
   search.disabled = true;
@@ -251,7 +269,7 @@ export async function openWorkspaceMemory(dotID = state.dot, { selectedID, filte
 
   const entries = workspaceEntries(dotID, data);
   const kinds = dotID === "zhuma" ? ["project", "missing"] :
-    dotID === "resume" ? ["resume"] : ["saved", "candidate"];
+    dotID === "resume" ? ["resume", "resumePdf"] : ["saved", "candidate"];
   const drafts = new Map();
   if (!kinds.includes(filter)) filter = "all";
   let displayedEntry;
@@ -319,6 +337,62 @@ export async function openWorkspaceMemory(dotID = state.dot, { selectedID, filte
         if (displayedEntry === selected) panel.firstElementChild.replaceWith(memoryBadge(selected.kind));
       });
     } else if (dotID === "resume") {
+      if (selected.kind === "resumePdf") {
+        panel.append(element("p", "保存时间　" + memoryDate(selected.savedAt), "workspace-meta"));
+        if (selected.updatedAt) {
+          panel.append(element("p", "更新时间　" + memoryDate(selected.updatedAt), "workspace-meta"));
+        }
+        const primaryActions = element("div", undefined, "workspace-actions resume-pdf-primary-actions");
+        appendResumeContent(panel, selected.content, primaryActions);
+        const download = element("a", "下载原始 PDF", "memory-button");
+        const archivePath = "/api/workspace-memory/resume-pdfs/" + encodeURIComponent(selected.id);
+        download.href = archivePath + "/download";
+        download.download = selected.fileName;
+        primaryActions.append(download);
+        const edit = button("编辑版本", () => {
+          const form = element("div", undefined, "resume-editor");
+          const title = element("input");
+          title.required = true;
+          title.maxLength = 160;
+          title.value = selected.title;
+          const content = element("textarea", undefined, "resume-copy");
+          content.required = true;
+          content.maxLength = 128 * 1024;
+          content.value = selected.content;
+          const titleLabel = element("label", "简历版本名称");
+          titleLabel.append(title);
+          const contentLabel = element("label", "简历正文");
+          contentLabel.append(content);
+          form.append(titleLabel, contentLabel);
+          showDialog("编辑简历版本", form, async () => {
+            if (!title.value.trim() || !content.value.trim()) throw new Error("请填写版本名称和正文。");
+            const saved = await submitAction(archivePath + "/edit", { title: title.value, content: content.value });
+            if (!current()) return;
+            Object.assign(selected, saved);
+            displayedEntry = undefined;
+            renderList();
+            $("workspace-feedback").textContent = "已更新「" + saved.title + "」。";
+          }, "保存");
+          title.focus();
+        }, "memory-button");
+        const remove = button("删除版本", () => {
+          const summary = element("p", "删除「" + selected.title + "」会清理工作区中的文字版和原始 PDF 副本。");
+          showDialog("删除简历版本", summary, async () => {
+            await api(archivePath + "/delete", {});
+            if (!current()) return;
+            const idx = entries.indexOf(selected);
+            if (idx !== -1) entries.splice(idx, 1);
+            renderFilters();
+            renderList();
+            $("workspace-feedback").textContent = "已删除「" + selected.title + "」。";
+          }, "删除");
+        }, "memory-button memory-dismiss");
+        const actions = element("div", undefined, "workspace-actions");
+        actions.append(primaryActions, edit, remove);
+        panel.append(actions);
+        detail.append(panel);
+        return;
+      }
       panel.append(element("p", "简历日期　" + resumeDateFor(selected), "workspace-meta"));
       const verification = resumeVerificationLabel(selected);
       if (verification) {
@@ -340,7 +414,8 @@ export async function openWorkspaceMemory(dotID = state.dot, { selectedID, filte
         onDismissed() {
           if (!current()) return;
           const moveFocus = panel.contains(document.activeElement);
-          entries.splice(entries.indexOf(selected), 1);
+          const idx = entries.indexOf(selected);
+          if (idx !== -1) entries.splice(idx, 1);
           renderFilters();
           renderList();
           if (moveFocus) (list.querySelector('[aria-pressed="true"]') ?? search).focus();
@@ -377,19 +452,30 @@ export async function openWorkspaceMemory(dotID = state.dot, { selectedID, filte
   renderList();
 }
 
-async function memories() {
+async function memories(refresh = false) {
+  const version = refresh ? memoriesDialogVersion : ++memoriesDialogVersion;
   const list = await api("/api/memories");
+  if (version !== memoriesDialogVersion || (refresh && (!$("dialog").open || $("dialog-title").textContent !== "记忆库")))
+    return;
   const panel = element("div");
   const content = element("textarea");
   content.placeholder = "输入要保存为候选的内容";
   content.setAttribute("aria-label", "记忆候选");
-  panel.append(
-    content,
-    button("添加候选", async () => {
-      await api("/api/memories", { content: content.value, scope: "user" });
-      await memories();
-    }),
-  );
+  const add = button("添加候选", async () => {
+    const text = content.value.trim();
+    if (!text) {
+      content.focus();
+      throw new Error("请输入记忆候选内容。");
+    }
+    add.disabled = true;
+    try {
+      await api("/api/memories", { content: text, scope: "user" });
+      await memories(true);
+    } finally {
+      add.disabled = false;
+    }
+  });
+  panel.append(content, add);
   for (const item of list) {
     const card = element(
       "div",
@@ -401,12 +487,16 @@ async function memories() {
       : item.status === "active"
         ? ["revoke"]
         : []) {
-      card.append(
-        button(action === "approve" ? "确认记忆" : "撤销", async () => {
-          await api("/api/memories/" + item.id + "/" + action, {});
-          await memories();
-        }),
-      );
+      const btn = button(action === "approve" ? "确认记忆" : "撤销", async () => {
+        btn.disabled = true;
+        try {
+          await api("/api/memories/" + encodeURIComponent(item.id) + "/" + action, {});
+          await memories(true);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+      card.append(btn);
     }
     panel.append(card);
   }
@@ -414,7 +504,7 @@ async function memories() {
 }
 
 export function bindMemory() {
-  $("memories").onclick = () => openWorkspaceMemory();
+  $("memories").onclick = () => openWorkspaceMemory(state.dot, { pushHistory: true });
   $("shared-memories").onclick = () => perform(memories);
-  $("workspace-select").onchange = (event) => openWorkspaceMemory(event.currentTarget.value);
+  $("workspace-select").onchange = (event) => openWorkspaceMemory(event.currentTarget.value, { pushHistory: true });
 }

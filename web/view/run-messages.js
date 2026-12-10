@@ -189,7 +189,7 @@ export function createRunRenderer(task, renderFrame, selectClaim, resumeFrom, su
         details.hidden = false;
         message?.append(details);
       }
-      renderRunUsage(event.data.usage, message);
+      renderRunUsage(event.data.usage, message, receipt?.reviewMemoryReferences);
       if (run) {
         for (const step of run.activeTools.values()) {
           step.textContent = step.textContent.replace("执行中", "已结束");

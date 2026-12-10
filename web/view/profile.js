@@ -1,14 +1,20 @@
 import { api } from "../core/api.js";
 import { $, setPage } from "../core/dom.js";
 import { profileHash } from "../core/state.js";
+import { closeTaskStream } from "./stream.js";
+
+let profileRequest = 0;
 
 export function showProfileName(displayName) {
-  $("profile-name").textContent = displayName;
-  $("profile-name").hidden = !displayName;
-  $("profile-icon").textContent = Array.from(displayName)[0] ?? "人";
+  const name = displayName ?? "";
+  $("profile-name").textContent = name;
+  $("profile-name").hidden = !name;
+  $("profile-icon").textContent = Array.from(name)[0] ?? "人";
 }
 
 export async function openProfile() {
+  const request = ++profileRequest;
+  closeTaskStream();
   setPage("profile");
   const field = $("display-name");
   const save = $("save-profile");
@@ -18,13 +24,15 @@ export async function openProfile() {
   status.textContent = "正在加载…";
   try {
     const { displayName } = await api("/api/profile");
+    if (request !== profileRequest || $("profile-page").hidden) return;
     showProfileName(displayName);
-    field.value = displayName;
+    field.value = displayName ?? "";
     status.textContent = "";
     field.disabled = false;
     save.disabled = false;
   } catch {
-    status.textContent = "个人资料加载失败，请重新打开。";
+    if (request === profileRequest && !$("profile-page").hidden)
+      status.textContent = "个人资料加载失败，请重新打开。";
   }
 }
 
@@ -49,6 +57,7 @@ export function bindProfile() {
       field.focus();
       return;
     }
+    const request = ++profileRequest;
     save.disabled = true;
     save.dataset.saving = "true";
     field.disabled = true;
@@ -56,15 +65,19 @@ export function bindProfile() {
     void (async () => {
       try {
         const profile = await api("/api/profile", { displayName });
-        field.value = profile.displayName;
         showProfileName(profile.displayName);
+        if (request !== profileRequest || $("profile-page").hidden) return;
+        field.value = profile.displayName;
         status.textContent = "已保存";
       } catch {
-        status.textContent = "保存失败，请重试。";
+        if (request === profileRequest && !$("profile-page").hidden)
+          status.textContent = "保存失败，请重试。";
       } finally {
         delete save.dataset.saving;
-        field.disabled = false;
-        save.disabled = false;
+        if (request === profileRequest && !$("profile-page").hidden) {
+          field.disabled = false;
+          save.disabled = false;
+        }
       }
     })();
   };

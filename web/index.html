@@ -38,12 +38,17 @@
           </div>
           <p id="group-count" class="session-group-count" hidden></p>
           <nav id="tasks" aria-label="会话列表" hidden></nav>
-          <button id="show-more-sessions" type="button" aria-controls="tasks" hidden>Show more</button>
+          <button id="show-more-sessions" type="button" aria-controls="tasks" hidden>展开更多</button>
         </div>
         <div class="rail-footer">
-          <a class="nav" href="/observability"><strong>运行观测</strong></a>
-          <div class="rail-status"><span class="status-dot"></span> 本地工作区</div>
-          <button class="nav" id="memories" type="button">◇ 工作区记忆</button>
+          <a class="nav observability-link" href="/observability">
+            <span class="observability-icon" aria-hidden="true"></span>
+            <strong>运行观测</strong>
+          </a>
+          <button class="nav" id="memories" type="button">
+            <span class="workspace-memory-icon" aria-hidden="true"></span>
+            <strong>工作区记忆</strong>
+          </button>
           <button class="nav" id="profile-settings" type="button">
             <span class="profile-icon" id="profile-icon" aria-hidden="true">人</span>
             <span class="profile-label">
@@ -51,6 +56,7 @@
               <span>个人设置</span>
             </span>
           </button>
+          <div class="rail-status"><span class="status-dot"></span> 本地工作区</div>
         </div>
       </aside>
       <main class="main" id="conversation-page" hidden>
@@ -81,22 +87,23 @@
           <div class="conversation" id="conversation" aria-live="polite"></div>
           <form id="compose" class="composer">
             <template id="resume-fields">
-              <label>经历类型<select id="resume-experience" required>
+              <label>经历类型<select data-resume-field="experience" required>
                 <option value="">请选择经历类型</option>
                 <option value="personal">个人项目</option>
                 <option value="internship">实习项目</option>
               </select></label>
               <div class="fields">
-                <label>项目名称<input id="resume-project" maxlength="160" placeholder="填写项目名称" /></label>
-                <label>目标岗位或 JD<input id="resume-target" maxlength="4000" placeholder="例如后端开发工程师" /></label>
-                <label>项目时间<input id="resume-period" maxlength="80" placeholder="例如 2026.02 – 2026.03" /></label>
+                <label>项目名称<input data-resume-field="project" maxlength="160" placeholder="填写项目名称" /></label>
+                <label>目标岗位或 JD<input data-resume-field="target" maxlength="4000" placeholder="例如后端开发工程师" /></label>
+                <label>项目时间<input data-resume-field="period" maxlength="80" placeholder="例如 2026.02 – 2026.03" /></label>
               </div>
-              <label>技术栈<input id="resume-stack" maxlength="1200" placeholder="例如 Spring Boot / Kafka / Redis" /></label>
-              <label>项目简介（可选）<textarea id="resume-summary" rows="2" maxlength="3000"
+              <label>技术栈<input data-resume-field="stack" maxlength="1200" placeholder="例如 Spring Boot / Kafka / Redis" /></label>
+              <label>项目简介（可选）<textarea data-resume-field="summary" rows="2" maxlength="3000"
                 placeholder="项目用途、服务对象或要解决的问题"></textarea></label>
-              <label>本人贡献<textarea id="resume-contribution" rows="2" maxlength="8000"
+              <label>本人贡献<textarea data-resume-field="contribution" rows="2" maxlength="8000"
                 placeholder="填写你亲自负责的事项、采取的动作和可验证的结果"></textarea></label>
             </template>
+            <div id="review-draft-bar" class="review-draft-bar" aria-live="polite" hidden></div>
             <div class="composer-box">
               <label class="sr-only" for="prompt">消息内容</label>
               <textarea
@@ -125,7 +132,7 @@
       <main id="workspace-memory" class="workspace-memory" hidden aria-labelledby="workspace-title">
         <div class="workspace-content workspace-library">
           <header class="workspace-header">
-            <h1 id="workspace-title">工作区长期记忆</h1>
+            <h1 id="workspace-title"><span class="workspace-title-spark" aria-hidden="true">✦</span>工作区长期记忆</h1>
             <div class="workspace-actions">
               <button class="memory-button" id="shared-memories" type="button">通用记忆</button>
               <button class="memory-button memory-primary" id="workspace-register" type="button" hidden>＋ 登记本地仓库</button>
@@ -176,6 +183,7 @@
           <nav class="dot-panel-tabs" aria-label="Dot 面板内容">
             <button type="button" data-panel-section="abilities" aria-controls="dot-abilities" aria-pressed="true">能力</button>
             <button type="button" data-panel-section="task" aria-controls="dot-task" aria-pressed="false">当前任务</button>
+            <button type="button" data-panel-section="projects" aria-controls="dot-projects" aria-pressed="false" hidden>项目</button>
             <button type="button" data-panel-section="settings" aria-controls="dot-settings" aria-pressed="false">设置</button>
           </nav>
           <section id="dot-abilities" aria-label="能力">
@@ -191,6 +199,10 @@
               <p id="dot-review-memory-status" role="status"></p>
               <ul id="dot-review-memory-list"></ul>
             </section>
+          </section>
+          <section id="dot-projects" aria-label="已登记项目" hidden>
+            <ul id="dot-project-list" class="dot-project-list"></ul>
+            <p id="dot-project-empty" class="dot-project-empty" hidden>还没有登记项目。</p>
           </section>
           <section id="dot-task" aria-label="当前任务" hidden>
             <div id="task-configuration">
@@ -240,8 +252,8 @@
         </div>
       </form>
     </dialog>
+    <aside id="pending-action-notice" aria-label="待核对操作" hidden></aside>
     <div id="error" role="alert" hidden></div>
     <script type="module" src="/assets/app.js"></script>
-    <aside id="pending-action-notice" aria-label="待核对操作" hidden></aside>
   </body>
 </html>

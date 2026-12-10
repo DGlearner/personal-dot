@@ -15,6 +15,12 @@ export async function bootstrap() {
     ...data.repositories.map((repo) => new Option(repo.name, repo.id)),
   );
   $("repo").value = data.repositories.some(({ id }) => id === chosen) ? chosen : "";
+  $("dot-project-list").replaceChildren(...data.repositories.map(({ name, path, sourceURL }) => {
+    const project = element("li", name);
+    project.title = sourceURL ?? path;
+    return project;
+  }));
+  $("dot-project-empty").hidden = data.repositories.length > 0;
   state.tasks = data.tasks;
   state.customDots = data.customDots ?? [];
   state.groups = data.groups ?? [];

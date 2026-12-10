@@ -3,7 +3,7 @@ import { submitAction } from "../core/actions.js";
 import { $, button, element, setPage, showDialog, showStatus } from "../core/dom.js";
 import { dotPath } from "../core/routes.js";
 import { focusComposer, setComposerText } from "./composer.js";
-import { getDot, runningStatuses, state, taskDot } from "../core/state.js";
+import { getDot, state, taskDot } from "../core/state.js";
 import { section } from "./messages.js";
 import { createRunRenderer } from "./run-messages.js";
 import { dot, draft, renderDotSessions, renderSessionHeading } from "./sessions.js";
@@ -17,13 +17,17 @@ function applyTask(task) {
   showStatus(task.status);
   const container = $("task-actions");
   container.replaceChildren();
+  if (!task || task.mode !== "review") {
+    const bar = $("review-draft-bar");
+    if (bar) { bar.replaceChildren(); bar.hidden = true; }
+  }
   if (task.mode === "edit") {
     if (task.worktreePath || task.status === "completed")
       container.append(button("查看历史差异", () => openDiff(task)));
     return;
   }
   container.append(button("会话上下文", async () => {
-    const url = "/api/tasks/" + task.id + "/context";
+    const url = "/api/tasks/" + encodeURIComponent(task.id) + "/context";
     const session = await api(url);
     if (state.task?.id !== task.id) return;
     const panel = element("div");
@@ -52,7 +56,7 @@ function applyTask(task) {
   if (["planning", "executing", "verifying"].includes(task.status))
     container.append(
       button("取消当前运行", () =>
-        api("/api/tasks/" + task.id + "/cancel", {}),
+        api("/api/tasks/" + encodeURIComponent(task.id) + "/cancel", {}),
       ),
     );
   if (
@@ -73,25 +77,57 @@ function applyTask(task) {
       );
     }
   }
-  if (task.worktreePath || (task.mode === "edit" && task.status === "completed"))
-    container.append(
-      button(
-        task.status === "ready_for_review" ? "审核差异" : "查看差异",
-        () => openDiff(task),
-      ),
-    );
-  if (task.mode === "edit" && task.worktreePath &&
-      ["ready_for_review", "awaiting_user", "failed", "cancelled"].includes(task.status))
-    container.append(button("重新验证", async () => {
-      await api("/api/tasks/" + task.id + "/revalidate", {});
-      await openTask(task.id);
-    }));
-  if (task.status === "completed" && task.worktreePath && task.commitSha)
-    container.append(button("释放 Worktree", async () => {
-      await api("/api/tasks/" + task.id + "/release", {});
-      await openTask(task.id);
-    }));
 }
+async function refreshReviewDraftBar(task, generation) {
+  const bar = $("review-draft-bar");
+  if (!bar) return;
+  if (!task || task.mode !== "review") {
+    bar.replaceChildren();
+    bar.hidden = true;
+    return;
+  }
+  try {
+    const { candidates = [] } = await api("/api/workspace-memory/review");
+    if (generation !== state.generation || state.task?.id !== task.id) return;
+    const pending = candidates.filter((entry) => entry.taskID === task.id);
+    if (!pending.length) {
+      bar.replaceChildren();
+      bar.hidden = true;
+      return;
+    }
+    bar.replaceChildren(...pending.slice(0, 3).map((entry) => {
+      const row = element("div", undefined, "review-draft-bar-item");
+      const meta = element("div", undefined, "review-draft-bar-meta");
+      const groups = entry.review?.breakdown?.groups?.length;
+      meta.append(
+        element("strong", entry.title),
+        element("span", groups ? `待落盘 · ${groups} 组问答` : "待落盘草稿"),
+      );
+      const actions = element("div", undefined, "review-draft-bar-actions");
+      actions.append(
+        button("立即落盘", async () => {
+          await submitAction("/api/workspace-memory/review/" + encodeURIComponent(entry.id), {
+            taskID: task.id,
+            title: entry.title,
+          });
+          await refreshReviewDraftBar(task, generation);
+        }, "primary"),
+        button("忽略", async () => {
+          await submitAction("/api/workspace-memory/review/" + encodeURIComponent(entry.id) + "/dismiss", {
+            taskID: task.id,
+          });
+          await refreshReviewDraftBar(task, generation);
+        }, "icon-button"),
+      );
+      row.append(meta, actions);
+      return row;
+    }));
+    bar.hidden = false;
+  } catch {
+    // Keep existing composer state if review draft polling fails.
+  }
+}
+
 function conversationNearBottom(conversation) {
   return conversation.getClientRects().length > 0 &&
     conversation.scrollHeight - conversation.clientHeight - conversation.scrollTop <= 2;
@@ -104,9 +140,10 @@ function scrollConversationToBottom(conversation) {
 
 export async function start(taskID, answer, resumeQuestionnaire, mentionOptions) {
   const generation = state.generation;
-  const run = await submitAction("/api/tasks/" + taskID + "/runs", { answer, resumeQuestionnaire, ...mentionOptions });
+  const run = await submitAction("/api/tasks/" + encodeURIComponent(taskID) + "/runs", { answer, resumeQuestionnaire, ...mentionOptions });
   if (generation !== state.generation) return;
-  if (state.task?.id !== taskID || !state.stream || state.stream.readyState === EventSource.CLOSED) {
+  const closedState = typeof EventSource !== "undefined" && EventSource.CLOSED !== undefined ? EventSource.CLOSED : 2;
+  if (state.task?.id !== taskID || !state.stream || state.stream.readyState === closedState) {
     await openTask(taskID);
     return;
   }
@@ -169,10 +206,10 @@ export async function openTask(taskID) {
   const generation = closeTaskStream();
   const events = await loadTaskHistory(taskID, generation);
   if (generation !== state.generation || location.href !== previousURL) return;
-  const { task } = await api("/api/tasks/" + taskID);
+  const { task } = await api("/api/tasks/" + encodeURIComponent(taskID));
   if (generation !== state.generation || location.href !== previousURL) return;
   setPage("conversation");
-  history.replaceState(null, "", task.groupID ? "/#group/" + task.groupID + "/" + task.id : dotPath(taskDot(task), task.id));
+  history.replaceState(null, "", task.groupID ? "/#group/" + encodeURIComponent(task.groupID) + "/" + encodeURIComponent(task.id) : dotPath(taskDot(task), task.id));
   state.room = !!task.groupID;
   state.groupDirectory = false;
   state.groupID = task.groupID ?? null;
@@ -184,8 +221,8 @@ export async function openTask(taskID) {
       $("read-scope").value = "";
     }
   }
-  state.handoff = null;
   state.evidenceFrom = null;
+  state.resumeSource = null;
   state.sessionStats = {
     rounds: 0,
     tokens: 0,
@@ -258,26 +295,30 @@ export async function openTask(taskID) {
       }
       if (!replaying) {
         renderSessionHeading();
-        api("/api/tasks/" + taskID)
+        void refreshReviewDraftBar(task, generation);
+        api("/api/tasks/" + encodeURIComponent(taskID))
           .then(({ task }) => {
             if (state.generation === generation) applyTask(task);
           })
           .catch(() => {});
       }
     } else if (!replaying && event.type === "state_changed") {
-      if (runningStatuses.includes(state.task.status))
+      if (state.task && event.data?.status) {
+        state.task.status = event.data.status;
         showStatus(event.data.status);
+      }
     }
     if (followReply) scrollConversationToBottom(conversation);
   }, events);
   renderSessionHeading();
   renderDotSessions();
+  void refreshReviewDraftBar(task, generation);
   if (task.groupID && timeline !== conversation.lastElementChild) timeline.scrollIntoView({ block: "start" });
   else scrollConversationToBottom(conversation);
 }
 
 async function openDiff(task) {
-  const data = await api("/api/tasks/" + task.id + "/diff");
+  const data = await api("/api/tasks/" + encodeURIComponent(task.id) + "/diff");
   const panel = element("div");
   const test = task.receipt?.test;
   if (test) panel.append(element("p", "测试 " + test.status + " · " + test.runID));

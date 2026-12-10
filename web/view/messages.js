@@ -4,6 +4,27 @@ import { submitAction } from "../core/actions.js";
 import { $, button, dotIcon, element, showDialog } from "../core/dom.js";
 
 const markdown = new MarkdownIt({ html: false, breaks: true }).disable("image");
+markdown.validateLink = (url) => {
+  const value = String(url ?? "").trim();
+  if (/^#[\w/-]+$/.test(value)) return true;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" || parsed.protocol === "mailto:";
+  } catch {
+    return false;
+  }
+};
+const defaultLinkOpen = markdown.renderer.rules.link_open ??
+  ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
+markdown.renderer.rules.link_open = (tokens, idx, options, env, self) => {
+  const href = tokens[idx].attrGet("href") ?? "";
+  if (/^https?:/i.test(href)) {
+    tokens[idx].attrSet("target", "_blank");
+    tokens[idx].attrSet("rel", "noopener noreferrer");
+    tokens[idx].attrSet("referrerpolicy", "no-referrer");
+  }
+  return defaultLinkOpen(tokens, idx, options, env, self);
+};
 const replySources = new WeakMap();
 const pendingMarkdown = new WeakSet();
 
@@ -50,6 +71,7 @@ export function appendMessageTime(role, createdAt) {
 export function section(label, text, createdAt, dotID, timeline = $("conversation")) {
   const article = element("article", undefined, "message");
   if (label === "你") article.classList.add("user");
+  if (dotID) article.dataset.messageDot = dotID;
   const role = element("div", undefined, "role");
   if (dotID) role.append(dotIcon(dotID));
   role.append(element("span", label));
@@ -59,15 +81,15 @@ export function section(label, text, createdAt, dotID, timeline = $("conversatio
   return article;
 }
 
-export function renderRunUsage(usage, message) {
-  if (!usage || !message) return;
+export function renderRunUsage(usage, message, references = []) {
+  if (!message || (!usage && !references.length)) return;
   const format = (value) => value.toLocaleString("zh-CN");
   let summary;
-  if (usage.requests === 0) {
+  if (usage?.requests === 0) {
     summary = "本轮 0 Token · 无模型调用";
-  } else if (!usage.reportedRequests) {
+  } else if (usage && !usage.reportedRequests) {
     summary = "本轮 Token 用量未上报";
-  } else {
+  } else if (usage) {
     const input = usage.input + usage.cacheRead + usage.cacheWrite;
     summary = `本轮 ${format(usage.totalTokens)} Token · 输入 ${format(input)} · 输出 ${format(usage.output)}`;
     if (usage.cacheRead) summary += ` · 缓存读取 ${format(usage.cacheRead)}`;
@@ -75,7 +97,33 @@ export function renderRunUsage(usage, message) {
     if (usage.reportedRequests < usage.requests) summary += " · 部分调用未上报";
     if (usage.source === "fixture") summary += " · 演示数据";
   }
-  message.append(element("p", summary, "run-usage"));
+  if (message.dataset.messageDot !== "review") {
+    if (summary) message.append(element("p", summary, "run-usage"));
+    return;
+  }
+  const footer = element("footer", undefined, "review-run-footer");
+  footer.setAttribute("aria-label", "本轮记忆与用量");
+  for (const { id, title, access } of references) {
+    const link = element("a", undefined, "review-run-chip review-memory-chip");
+    link.href = "/#memory/review/" + encodeURIComponent(id);
+    const label = access === "read" ? "已读取" : "搜到";
+    link.title = label + "工作区面经 · " + title;
+    link.append(reviewChipIcon("✦"), element("span", label, "review-chip-label"),
+      element("span", title, "review-chip-title"), reviewChipIcon("↗"));
+    footer.append(link);
+  }
+  if (summary) {
+    const usageLine = element("p", undefined, "review-run-usage");
+    usageLine.append(reviewChipIcon("ϟ"), element("span", summary));
+    footer.append(usageLine);
+  }
+  message.append(footer);
+}
+
+function reviewChipIcon(symbol) {
+  const icon = element("span", symbol, "review-chip-icon");
+  icon.setAttribute("aria-hidden", "true");
+  return icon;
 }
 const interviewSegmentLabels = {
   question: "提问", answer: "回答摘要", follow_up: "追问", feedback: "面试官反馈", other: "待核对",
@@ -193,7 +241,7 @@ export function openInterviewSave(entry, onSaved) {
       name.focus();
       throw new Error("请输入面经名称。");
     }
-    const saved = await submitAction("/api/workspace-memory/review/" + entry.id, {
+    const saved = await submitAction("/api/workspace-memory/review/" + encodeURIComponent(entry.id), {
       taskID: entry.taskID,
       title: name.value.trim(),
       interviewDate: date.value || undefined,
@@ -234,12 +282,12 @@ function renderResumeDraft(container, draft) {
 function resumeText(draft) {
   const heading = draft.project + "　" + (draft.period || "时间待补充");
   const stack = draft.techStack?.join(" / ") || "待补充";
-  const plain = element("span");
+  const inlinePlain = (value) => markdown.parseInline(value, {})[0]?.children?.map((token) =>
+    token.type === "softbreak" || token.type === "hardbreak" ? "\n" : token.content).join("") ?? value;
   return [heading, "项目简介：" + draft.overview, "技术栈：" + stack,
     ...draft.highlights.map(({ title, text }) => {
       const label = resumeHeading(title);
-      plain.innerHTML = markdown.renderInline(text);
-      return "• " + (label ? label + "：" : "") + plain.textContent;
+      return "• " + (label ? label + "：" : "") + inlinePlain(text);
     }),
   ].join("\n");
 }
@@ -256,7 +304,7 @@ function showResumeCopyNotice(button) {
   sparks.setAttribute("aria-hidden", "true");
   notice.append(sparks);
   (button.closest("dialog[open]") ?? document.body).append(notice);
-  notice.showPopover();
+  try { notice.showPopover?.(); } catch {}
 
   const listeners = new AbortController();
   function position() {
@@ -304,11 +352,52 @@ function resumeCopyButton(content) {
 }
 
 export function appendResumeText(container, draft, content = resumeText(draft)) {
-  const preview = element("textarea", undefined, "resume-copy");
-  preview.value = content;
-  preview.readOnly = true;
-  preview.setAttribute("aria-label", "简历条目正文");
-  container.append(preview, resumeCopyButton(content));
+  appendResumeContent(container, content);
+}
+
+const resumeSectionTitle = /^(?:个人信息|联系方式|个人简介|教育(?:经历|背景)|工作与实习经历|(?:工作|实习|项目)(?:经历|经验)|专业技能|个人技能|技能|自我评价|荣誉奖项|其他|未归类|Contact|Education|Experience|Work Experience|Internship Experience|Projects|Skills|Technical Skills|Summary|Awards)\s*[：:]?$/i;
+const workSectionTitle = /^(?:工作与实习经历|(?:工作|实习)(?:经历|经验)|(?:Work |Internship )?Experience)$/i;
+const experienceDate = "\\d{4}(?:[./-]\\d{1,2}|年\\s*\\d{1,2}月)";
+const experiencePeriod = new RegExp(
+  experienceDate + "\\s*(?:至今|(?:-{1,2}|[–—~～]|至|到|to)\\s*(?:" + experienceDate + "|至今|今|现在|Present|Current))$",
+  "i",
+);
+
+export function appendResumeContent(container, content, actions = container) {
+  const preview = element("section", undefined, "resume-reading-content");
+  preview.setAttribute("aria-label", "简历正文");
+  let block = preview;
+  let lines = [];
+  let workSection = false;
+  let seenExperience = false;
+  const appendBody = () => {
+    const text = lines.join("\n").trim();
+    if (text) block.append(element("div", text, "resume-reading-text"));
+    lines = [];
+  };
+  for (const line of content.split(/\r?\n/)) {
+    const title = line.trim();
+    if (!resumeSectionTitle.test(title)) {
+      const periodIndex = workSection ? title.search(experiencePeriod) : -1;
+      const heading = periodIndex > 0 ? title.slice(0, periodIndex).trim() : "";
+      if (heading && !/^[•●▪*-]|[：:。！？!?]/.test(heading)) {
+        if (seenExperience && lines.at(-1)?.trim()) lines.push("");
+        seenExperience = true;
+      }
+      lines.push(line);
+      continue;
+    }
+    appendBody();
+    const sectionTitle = title.replace(/[：:]$/, "").trim();
+    workSection = workSectionTitle.test(sectionTitle);
+    seenExperience = false;
+    block = element("section", undefined, "resume-reading-section");
+    block.append(element("h3", sectionTitle));
+    preview.append(block);
+  }
+  appendBody();
+  container.append(preview);
+  actions.append(resumeCopyButton(content));
 }
 
 export function resumeDateFor(entry) {
@@ -338,7 +427,7 @@ export function openResumeSave(entry, saved, onSaved) {
   showDialog(saved ? "编辑简历条目" : "保存简历草稿", editor, async () => {
     const title = name.value.trim();
     if (!title || !content.value.trim()) throw new Error("请填写草稿名称和条目正文。");
-    const url = "/api/workspace-memory/resume/" + entry.id;
+    const url = "/api/workspace-memory/resume/" + encodeURIComponent(entry.id);
     const payload = { title, resumeDate: date.value, content: content.value.trim() };
     const result = saved
       ? await submitAction(url + "/edit", payload)
@@ -361,7 +450,7 @@ export function renderReceipt(receipt, reply, messages, details, outcome, taskID
     const title = cite.path + ":" + range;
     if (!origin) return element("code", title);
     const link = button(title, async () => {
-      const path = "/api/tasks/" + origin.taskID + "/runs/" + origin.runID + "/evidence/" + cite.evidenceID;
+      const path = "/api/tasks/" + encodeURIComponent(origin.taskID) + "/runs/" + encodeURIComponent(origin.runID) + "/evidence/" + encodeURIComponent(cite.evidenceID);
       const { text, startLine, endLine } = await api(path);
       const width = String(endLine).length;
       const numbered = text.split("\n").map((line, index) =>
@@ -372,7 +461,7 @@ export function renderReceipt(receipt, reply, messages, details, outcome, taskID
     link.title = title + " · " + cite.commitSha.slice(0, 12);
     return link;
   };
-  const conclusion = receipt.conclusion.replace(/\[([\da-f,-]+(?:\s+[\da-f,-]+)*)\]/gi, (match, value) => {
+  const conclusion = (receipt.conclusion ?? "").replace(/\[([\da-f,-]+(?:\s+[\da-f,-]+)*)\]/gi, (match, value) => {
     const ids = value.split(",").map((id) => id.trim());
     return ids.every((id) => references.has(id))
       ? "[" + ids.map((id) => references.get(id)).join(", ") + "]"
@@ -406,7 +495,7 @@ export function renderReceipt(receipt, reply, messages, details, outcome, taskID
     actions.append(resumeCopyButton(resumeText(draft)));
     const save = button("保存到简历工作区", async () => {
       const id = receipt.runID;
-      const { saved } = await api("/api/workspace-memory/resume/" + id);
+      const { saved } = await api("/api/workspace-memory/resume/" + encodeURIComponent(id));
       openResumeSave({ id, taskID, draft }, saved, () => {
         save.textContent = "编辑已保存条目";
       });
@@ -432,9 +521,9 @@ export function renderReceipt(receipt, reply, messages, details, outcome, taskID
       details.append(reference);
     }
     if (status === "completed" && !receipt.evidenceSource) {
-      const title = review.summaryTitle || review.segments?.find(({ kind }) => kind === "question")?.analysis || quote;
+      const title = (review.summaryTitle || review.segments?.find(({ kind }) => kind === "question")?.analysis || quote || "").slice(0, 160);
       const save = button("保存到长期记忆", () =>
-        openInterviewSave({ id: receipt.runID, taskID, title: title.slice(0, 160) }, (saved) => {
+        openInterviewSave({ id: receipt.runID, taskID, title }, (saved) => {
           save.replaceWith(element("p", "已保存「" + saved.title + "」", "workspace-meta"));
         }),
       );

@@ -7,6 +7,7 @@ let renderedDot;
 let section = "abilities";
 let opener;
 let reviewMemoryRequest = 0;
+const taskPanelSection = () => state.dot === "zhuma" && (state.task?.repositoryID || state.task?.groupID) ? "projects" : "task";
 const savedDate = new Intl.DateTimeFormat("zh-CN", {
   year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
 });
@@ -27,8 +28,9 @@ async function renderSavedReviews(dotID) {
     if (!current()) return;
     for (const { id, title, savedAt } of [...saved].sort((a, b) => b.savedAt.localeCompare(a.savedAt))) {
       const row = element("li");
-      const time = element("time", savedDate.format(new Date(savedAt)));
-      time.dateTime = savedAt;
+      const parsed = new Date(savedAt);
+      const time = element("time", Number.isFinite(parsed.getTime()) ? savedDate.format(parsed) : "");
+      if (Number.isFinite(parsed.getTime())) time.dateTime = savedAt;
       const entry = button(undefined, () =>
         openWorkspaceMemory("review", { selectedID: id, filter: "saved", pushHistory: true }),
       "dot-review-memory-entry");
@@ -43,7 +45,15 @@ async function renderSavedReviews(dotID) {
 }
 
 export function renderDotPanel(force = false) {
-  if ($("task-context").hidden || (!force && renderedDot === state.dot)) return;
+  const isZhuma = state.dot === "zhuma";
+  const taskTab = document.querySelector('[data-panel-section="task"]');
+  taskTab.hidden = isZhuma && Boolean(state.task?.repositoryID || state.task?.groupID);
+  taskTab.textContent = isZhuma ? "任务配置" : "当前任务";
+  document.querySelector('[data-panel-section="projects"]').hidden = !isZhuma;
+  if ($("task-context").hidden) return;
+  if (section === "task" && taskTab.hidden) setSection("projects");
+  else if (section === "projects" && !isZhuma) setSection("abilities");
+  if (!force && renderedDot === state.dot) return;
   const dot = getDot(state.dot);
   if (!dot) return;
   renderedDot = dot.id;
@@ -55,7 +65,12 @@ export function renderDotPanel(force = false) {
   $("dot-panel-role").hidden = !$("dot-panel-role").textContent;
   $("dot-panel-model").textContent = dotModel(dot.id) ?? "演示模式";
   $("dot-panel-skills").replaceChildren(...(capability?.skills?.length
-    ? capability.skills.map(({ id }) => element("span", id, "dot-skill"))
+    ? capability.skills.map(({ id, name }) => {
+        const card = element("span", undefined, "dot-skill-card");
+        card.title = id;
+        card.append(element("strong", name || id));
+        return card;
+      })
     : [document.createTextNode("未加载 Skill")]));
   const builtIn = capability?.builtIn ?? [];
   $("dot-panel-builtin-label").hidden = !builtIn.length;
@@ -81,7 +96,7 @@ function setSection(next) {
     tab.setAttribute("aria-pressed", String(active));
     $(tab.getAttribute("aria-controls")).hidden = !active;
   }
-  $("show-task-actions").setAttribute("aria-expanded", String(next === "task"));
+  $("show-task-actions").setAttribute("aria-expanded", String(next === taskPanelSection()));
 }
 
 function closePanel() {
@@ -106,7 +121,7 @@ export function bindDotPanel(onSaved) {
   }
 
   $("toggle-dot-panel").onclick = ({ currentTarget }) => toggle("abilities", currentTarget);
-  $("show-task-actions").onclick = ({ currentTarget }) => toggle("task", currentTarget);
+  $("show-task-actions").onclick = ({ currentTarget }) => toggle(taskPanelSection(), currentTarget);
   $("close-dot-panel").onclick = closePanel;
   for (const tab of document.querySelectorAll("[data-panel-section]")) {
     tab.onclick = () => setSection(tab.dataset.panelSection);
@@ -144,6 +159,7 @@ export function bindDotPanel(onSaved) {
         }
       } catch (error) {
         if (state.dot === dotID) status.textContent = error.message;
+        else throw error;
       } finally {
         save.disabled = false;
       }

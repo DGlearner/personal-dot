@@ -19,7 +19,7 @@ export async function perform(action) {
   try {
     await action();
   } catch (error) {
-    $("error").textContent = error.message;
+    $("error").textContent = error?.message || "请求失败";
     $("error").hidden = false;
   }
 }
@@ -39,25 +39,38 @@ export function showStatus(status) {
   $("session-status").dataset.status = status;
 }
 
-export function showDialog(title, node, submit, label = "确认", { fixedSize = false } = {}) {
-  $("dialog").classList.toggle("create-dialog", fixedSize);
+let dialogToken = 0;
+
+export function showDialog(title, node, submit, label = "确认", { fixedSize = false, onCancel } = {}) {
+  const token = ++dialogToken;
+  const dialog = $("dialog");
+  let completed = false;
+  dialog.classList.toggle("create-dialog", fixedSize);
   $("dialog-title").textContent = title;
   $("dialog-body").replaceChildren(node);
   $("dialog-submit").hidden = !submit;
+  $("dialog-submit").disabled = false;
   $("dialog-submit").textContent = label;
+  dialog.onclose = () => {
+    if (token === dialogToken) dialogToken++;
+    if (!completed) onCancel?.();
+  };
   $("dialog-form").onsubmit = (event) => {
     event.preventDefault();
-    if (!submit) return;
+    if (!submit || token !== dialogToken) return;
     perform(async () => {
       $("dialog-submit").disabled = true;
       try {
-        if ((await submit()) !== false) $("dialog").close();
+        if ((await submit()) !== false && token === dialogToken) {
+          completed = true;
+          dialog.close();
+        }
       } finally {
-        $("dialog-submit").disabled = false;
+        if (token === dialogToken) $("dialog-submit").disabled = false;
       }
     });
   };
-  if (!$("dialog").open) $("dialog").showModal();
+  if (!dialog.open) dialog.showModal();
 }
 export function setPage(page) {
   $("workspace-memory").hidden = page !== "memory";

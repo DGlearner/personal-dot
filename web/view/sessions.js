@@ -1,7 +1,7 @@
 import { api } from "../core/api.js";
 import { $, button, dotIcon, element, setPage, showDialog } from "../core/dom.js";
 import { dotPath } from "../core/routes.js";
-import { setComposerText } from "./composer.js";
+import { openResumePdf, setComposerText } from "./composer.js";
 import { dotModel, getDot, getGroup, labels, runningStatuses, state, taskDot } from "../core/state.js";
 import { renderDotPanel } from "./dot-panel.js";
 import { closeTaskStream } from "./stream.js";
@@ -55,10 +55,18 @@ export function dot(id) {
     $("prompt").placeholder = unavailable || "继续和" + recipientName + "对话";
   }
   if (group && !task) $("prompt").placeholder = "在群聊中发消息，可用 @ 指定 Dot";
+  $("group-prompt").dataset.placeholder = group
+    ? (unavailable || (task ? "继续在群聊中回复，可用 @ 指定 Dot" : "在群聊中发消息，可用 @ 指定 Dot"))
+    : "";
   const composerContext = $("composer-task-context");
   const replyInProgress = task && runningStatuses.includes(task.status);
   composerContext.textContent = group && replyInProgress ? "正在回复 · " + sessionTitle(task) : group && !task ? "新话题" : "";
   composerContext.hidden = !composerContext.textContent;
+  const draftBar = $("review-draft-bar");
+  if (draftBar && (!task || task.mode !== "review")) {
+    draftBar.replaceChildren();
+    draftBar.hidden = true;
+  }
   $("send").disabled = !!unavailable;
   renderPromptSuggestions({ id, task, unavailable });
   renderSessionHeading();
@@ -78,6 +86,8 @@ function renderPromptSuggestions({ id, task, unavailable }) {
           ["分析这段面试回答", "请帮我分析这段面试回答：\n\n"],
           ["按问答拆分面经", "请把下面的面经按提问、回答和追问拆分：\n\n"],
         ];
+  } else if (id === "resume") {
+    examples = [["面试预答", "基于当前简历条目，帮我做面试预答。"]];
   } else if (id === "zhuma") {
     examples = task
       ? [["给出对应的源码位置"], ["再解释一下边界情况"]]
@@ -88,6 +98,11 @@ function renderPromptSuggestions({ id, task, unavailable }) {
       : [["你能帮我做什么？"], ["能给我一个使用示例吗？"]];
   }
 
+  if (id === "resume") {
+    const upload = button("上传简历 PDF", openResumePdf, "prompt-suggestion");
+    upload.disabled = Boolean(unavailable);
+    suggestions.append(upload);
+  }
   for (const [label, text = label] of examples) {
     const suggestion = button(label, () => {
       setComposerText(text, true);
@@ -154,7 +169,7 @@ function renameSession(task) {
       name.focus();
       throw new Error("请输入会话名称。");
     }
-    const saved = await api("/api/tasks/" + task.id + "/title", { title });
+    const saved = await api("/api/tasks/" + encodeURIComponent(task.id) + "/title", { title });
     const session = state.tasks.find(({ id }) => id === task.id);
     if (session) session.title = saved.title;
     if (state.task?.id === task.id) {
@@ -233,7 +248,6 @@ export function draft(id = state.dot, { room = false, showHistory = false, group
   setPage("conversation");
   state.task = null;
   state.sessionStats = null;
-  state.handoff = null;
   state.evidenceFrom = null;
   state.room = room;
   state.groupID = groupID;
@@ -248,8 +262,8 @@ export function draft(id = state.dot, { room = false, showHistory = false, group
   dot(group && !group.memberIDs.includes(id) ? group.memberIDs[0] : id);
   $("handoff-note").textContent = "";
   const generation = closeTaskStream();
-  const page = groupDirectory ? "/#groups" : group ? "/#group/" + group.id : room ? "/#room/" + state.dot : dotPath(state.dot);
-  history.replaceState(room ? { recipient: state.dot, showHistory, newTopic: !!group } : null, "", page);
+  const page = groupDirectory ? "/#groups" : group ? "/#group/" + encodeURIComponent(group.id) : room ? "/#room/" + encodeURIComponent(state.dot) : dotPath(state.dot);
+  history.replaceState(room || showHistory ? { recipient: state.dot, showHistory, newTopic: !!group } : null, "", page);
   $("status").textContent = "暂无任务";
   $("status").parentElement.removeAttribute("data-status");
   $("task-actions").replaceChildren();
@@ -262,7 +276,7 @@ export function draft(id = state.dot, { room = false, showHistory = false, group
     $("conversation").replaceChildren(element("p", message, "empty-state"));
     return;
   }
-  if (room) {
+  if (room || showHistory) {
     renderRoom(showHistory);
     return;
   }
@@ -290,13 +304,12 @@ function renderRoom(showHistory) {
   const hero = element("div", undefined, "room-hero");
   const burst = element("div", undefined, "room-burst");
   burst.setAttribute("aria-hidden", "true");
-  const group = getGroup();
-  hero.append(element("h2", group?.name ?? "发起任务"), burst);
+  hero.append(element("h2", "任务记录"), burst);
 
   const history = element("details", undefined, "history-panel");
   history.open = showHistory;
   const list = element("div", undefined, "history-list");
-  const tasks = group ? state.tasks.filter((task) => task.groupID === group.id) : state.tasks;
+  const tasks = state.tasks.filter((task) => taskDot(task) === state.dot && !task.groupID);
   for (const task of tasks) {
     const id = taskDot(task);
     const icon = dotIcon(id);
@@ -312,15 +325,14 @@ function renderRoom(showHistory) {
   }
   if (!tasks.length) list.append(element("p", "还没有任务记录。"));
   history.append(element("summary", "任务记录"), list);
-  overview.append(hero);
-  if (group?.goal) overview.append(element("p", group.goal));
-  overview.append(history);
+  overview.append(hero, history);
   $("conversation").replaceChildren(overview);
 }
 
 export async function openDot(id) {
   const latest = state.tasks.find((task) => taskDot(task) === id && !task.groupID);
-  if (!state.room && latest && state.task?.id === latest.id) {
+  const closedState = typeof EventSource !== "undefined" && EventSource.CLOSED !== undefined ? EventSource.CLOSED : 2;
+  if (!state.room && latest && state.task?.id === latest.id && state.stream && state.stream.readyState !== closedState) {
     setPage("conversation");
     history.replaceState(null, "", dotPath(id, latest.id));
     return;

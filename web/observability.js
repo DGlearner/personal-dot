@@ -5,6 +5,7 @@ const list = document.querySelector("#runs");
 const template = document.querySelector("#run-template");
 const status = document.querySelector("#run-status");
 const refresh = document.querySelector("#refresh");
+const dashboardDays = document.querySelector("#dashboard-days");
 const dashboard = document.querySelector("#dashboard");
 const failedOnly = document.querySelector("#failed-only");
 const clearFilter = document.querySelector("#clear-filter");
@@ -30,8 +31,9 @@ const modeLabels = { inspect: "查证", review: "复盘", chat: "对话", edit: 
 const errors = {
   LANGFUSE_AUTH_FAILED: "Langfuse 认证失败，请核对项目密钥和区域地址。",
   LANGFUSE_READ_FAILED: "暂时无法读取 Langfuse，请检查服务地址后重试。",
+  LANGFUSE_RATE_LIMITED: "Langfuse 请求过于频繁，请稍后刷新。",
 };
-const nameFor = (kind, id) => names[kind][id] ?? (kind === "dots" ? dotLabels[id] ?? id : "群聊 " + id.slice(0, 8));
+const nameFor = (kind, id) => names[kind][id] ?? (kind === "dots" ? dotLabels[id] ?? id ?? "未知" : "群聊 " + String(id ?? "").slice(0, 8));
 const cacheRate = ({ measured, cached, input }) => measured && input > 0
   ? new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 }).format(cached / input)
   : "—";
@@ -63,7 +65,7 @@ function metrics(run) {
 function renderTree(observations) {
   const ids = new Set(observations.map(({ id }) => id));
   const groups = new Map();
-  for (const item of [...observations].sort((a, b) => a.startTime.localeCompare(b.startTime))) {
+  for (const item of [...observations].sort((a, b) => (a.startTime ?? "").localeCompare(b.startTime ?? ""))) {
     const parent = ids.has(item.parentObservationId) ? item.parentObservationId : null;
     if (!groups.has(parent)) groups.set(parent, []);
     groups.get(parent).push(item);
@@ -95,12 +97,15 @@ function renderTree(observations) {
     }
     return list;
   }
-  return branch(groups.get(null) ?? []);
+  const root = branch(groups.get(null) ?? []);
+  const orphans = observations.filter((item) => !seen.has(item.id));
+  if (orphans.length) root.append(...branch(orphans).children);
+  return root;
 }
 
 function renderRun({ run, observations, truncated, broken }) {
   const card = template.content.firstElementChild.cloneNode(true);
-  const [, dot, mode] = run.name.split(".");
+  const [, dot, mode] = (run.name ?? "").split(".");
   card.classList.toggle("run-failed", broken);
   card.querySelector("strong").textContent = [
     broken ? "失败链路" : null, run.groupID ? nameFor("groups", run.groupID) : null,
@@ -132,7 +137,7 @@ function renderRun({ run, observations, truncated, broken }) {
       detail.replaceChildren(info, renderTree(data.observations));
     } catch (error) {
       requested = false;
-      detail.textContent = (errors[error.message] ?? "无法读取这次运行。") + " 收起后重新展开即可重试。";
+      detail.textContent = (errors[error.code ?? error.message] ?? "无法读取这次运行。") + " 收起后重新展开即可重试。";
     }
   });
   return card;
@@ -160,6 +165,7 @@ function renderCards(kind, entries) {
 }
 
 function draw() {
+  if (!model) return;
   const { rows, totals, dots, groups } = model;
   const tiles = [
     ["总消耗", tokenSummary(totals)],
@@ -195,9 +201,11 @@ function draw() {
 
 async function load() {
   refresh.disabled = true;
+  dashboardDays.disabled = true;
   status.textContent = "正在读取 Langfuse…";
   try {
-    const { configured, runs, observations, truncated, dotNames, groupNames } = await api("/api/observability/dashboard");
+    const { configured, runs, observations, truncated, rootsTruncated, childrenTruncated, dotNames, groupNames } =
+      await api("/api/observability/dashboard?days=" + encodeURIComponent(dashboardDays.value));
     names = { dots: dotNames, groups: groupNames };
     model = summarizeRuns(runs, observations, truncated);
     dashboard.hidden = !runs.length;
@@ -205,16 +213,23 @@ async function load() {
     if (runs.length) draw();
     else { list.replaceChildren(); pagination.hidden = true; }
     status.textContent = !configured ? "请在 .env 配置 Langfuse 项目密钥并重启 Personal Dot。"
-      : truncated ? "部分执行步骤超出读取上限，统计只包含已读取的步骤。"
+      : rootsTruncated && childrenTruncated ? "运行和执行步骤均达到读取上限，当前统计不完整。"
+      : rootsTruncated ? "运行记录达到读取上限，当前统计不完整。"
+      : childrenTruncated ? "执行步骤达到读取上限，当前统计不完整。"
       : runs.length ? "" : "暂无运行记录。完成一次 Dot 任务后，等待几秒再刷新。";
   } catch (error) {
-    status.textContent = errors[error.message] ?? "读取失败，请重试。";
+    dashboard.hidden = true;
+    pagination.hidden = true;
+    list.replaceChildren();
+    status.textContent = errors[error.code ?? error.message] ?? "读取失败，请重试。";
   } finally {
     refresh.disabled = false;
+    dashboardDays.disabled = false;
   }
 }
 
 refresh.addEventListener("click", load);
+dashboardDays.addEventListener("change", () => { page = 1; void load(); });
 failedOnly.addEventListener("change", () => { page = 1; draw(); });
 clearFilter.addEventListener("click", () => { activeFilter = undefined; page = 1; draw(); failedOnly.focus(); });
 for (const [button, offset] of [[previousPage, -1], [nextPage, 1]]) {

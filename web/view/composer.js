@@ -2,7 +2,120 @@ import { api } from "../core/api.js";
 import { acknowledgeAction, submitAction } from "../core/actions.js";
 import { $, button, dotIcon, element, perform, showDialog } from "../core/dom.js";
 import { availableDots, getGroup, state, taskDot } from "../core/state.js";
+import { bootstrap } from "./bootstrap.js";
 import { openTask, start } from "./task.js";
+
+export function openResumePdf() {
+  const panel = element("div", undefined, "resume-editor");
+  const file = element("input");
+  file.type = "file";
+  file.accept = ".pdf,application/pdf";
+  file.required = true;
+  const label = element("label", "选择简历 PDF");
+  label.append(file);
+  const status = element("p");
+  status.setAttribute("role", "status");
+  const ocr = element("input");
+  ocr.type = "checkbox";
+  ocr.style.width = "auto";
+  const ocrLabel = element("label");
+  ocrLabel.append(ocr, document.createTextNode(" 使用中文 OCR（中文缺失或扫描件）"));
+  panel.append(label, ocrLabel, status);
+  showDialog("上传简历 PDF", panel, async () => {
+    const pdf = file.files[0];
+    if (!pdf) return false;
+    if (pdf.size > 5 * 1024 * 1024) {
+      status.textContent = "请选择 5 MB 以内的 PDF。";
+      return false;
+    }
+    status.textContent = "正在整理简历…";
+    try {
+      const response = await fetch("/api/resume/pdf" + (ocr.checked ? "?ocr=1" : ""), {
+        method: "POST", headers: { "Content-Type": "application/pdf" }, body: pdf,
+      });
+      let result = null;
+      try {
+        result = await response.json();
+      } catch {
+        result = null;
+      }
+      if (!response.ok || result === null) {
+        const errors = {
+          PDF_NO_TEXT: "这份 PDF 没有可提取的文字。勾选「使用中文 OCR」后再试。",
+          PDF_PAGE_LIMIT: "请选择 10 页以内的 PDF。",
+          INVALID_PDF: "请选择有效的 PDF。",
+        };
+        throw new Error(errors[result?.error] ?? "PDF 识别失败，请检查文件后重试。");
+      }
+      if (!$("dialog").open || !panel.isConnected) return false;
+      const preview = element("div", undefined, "resume-editor");
+      const sections = result.sections.map(({ title, text }) => {
+        const field = element("label", title);
+        const editor = element("textarea");
+        editor.rows = 3;
+        editor.value = text;
+        field.append(editor);
+        preview.append(field);
+        return { title, editor };
+      });
+      const version = element("input");
+      version.maxLength = 160;
+      version.value = pdf.name.replace(/\.pdf$/i, "").slice(0, 160);
+      const versionLabel = element("label", "简历版本名称");
+      versionLabel.append(version);
+      const saveStatus = element("p");
+      saveStatus.setAttribute("role", "status");
+      const save = button("保存版本到工作区记忆", async () => {
+        const content = sections.filter(({ editor }) => editor.value.trim())
+          .map(({ title, editor }) => title + "：\n" + editor.value.trim()).join("\n\n");
+        const title = version.value.trim();
+        if (!title || !content) {
+          saveStatus.textContent = "请填写版本名称并保留文字内容。";
+          return;
+        }
+        save.disabled = true;
+        saveStatus.textContent = "正在保存…";
+        try {
+          const pdfBase64 = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result).split(",", 2)[1]);
+            reader.onerror = () => reject(new Error("无法读取原始 PDF。"));
+            reader.readAsDataURL(pdf);
+          });
+          await submitAction("/api/workspace-memory/resume-pdfs", {
+            title, fileName: pdf.name, content, pdfBase64,
+          });
+          saveStatus.textContent = "已保存文字版及原始 PDF。";
+        } catch (error) {
+          saveStatus.textContent = error.message;
+          save.disabled = false;
+        }
+      });
+      const markDirty = () => {
+        save.disabled = false;
+      };
+      version.addEventListener("input", markDirty);
+      for (const { editor } of sections) editor.addEventListener("input", markDirty);
+      preview.prepend(versionLabel);
+      const actions = element("div", undefined, "workspace-actions");
+      actions.append(save);
+      preview.append(actions, saveStatus);
+      if (result.formatting === "unavailable") saveStatus.textContent = "请配置简历 Dot 的模型以启用自动整理。";
+      if (result.formatting === "fallback") saveStatus.textContent = "本次整理未完成，请核对文字后保存。";
+      showDialog("核对简历识别结果", preview, () => {
+        const content = sections.filter(({ title, editor }) => title !== "个人信息" && editor.value.trim())
+          .map(({ title, editor }) => title + "：\n" + editor.value.trim()).join("\n\n");
+        if (!content || content.length > 15_800)
+          throw new Error("请保留要用于预答的内容，并精简到 15,800 字以内。");
+        setComposerText("基于下面的简历内容，帮我做面试预答。\n\n" + content);
+        requestAnimationFrame(focusComposer);
+      }, "带入面试预答");
+    } catch (error) {
+      status.textContent = error.message;
+    }
+    return false;
+  }, "识别简历");
+}
 
 async function whileSending(send) {
   state.pending = true;
@@ -91,7 +204,7 @@ function createResumeFields(seed) {
   const panel = document.createElement("div");
   panel.className = "resume-questionnaire";
   panel.append($("resume-fields").content.cloneNode(true));
-  const field = (id) => panel.querySelector("#resume-" + id);
+  const field = (id) => panel.querySelector(`[data-resume-field="${id}"]`);
   field("project").value = seed?.projectName ?? "";
   field("experience").value = seed?.experienceType ?? "";
   field("target").value = seed?.target ?? "";
@@ -119,7 +232,7 @@ function createResumeFields(seed) {
     }
     return {
       projectName, target, contribution,
-      experienceType: field("experience").value,
+      experienceType: field("experience").value || undefined,
       projectSummary: field("summary").value.trim() || undefined,
       period: field("period").value.trim() || undefined,
       techStack: field("stack").value.split(/[/,，、]/).map((item) => item.trim()).filter(Boolean),
@@ -128,9 +241,9 @@ function createResumeFields(seed) {
   return { panel, field, read };
 }
 
-export function openResumeQuestionnaire(seed, submit) {
+function openResumeQuestionnaire(seed, submit, onCancel) {
   const { panel, field, read } = createResumeFields(seed);
-  showDialog("补充简历项目资料", panel, () => submit(read()), "生成简历条目");
+  showDialog("补充简历项目资料", panel, () => submit(read()), "生成简历条目", { onCancel });
   (field("project").value ? field("target") : field("project")).focus();
 }
 
@@ -195,7 +308,10 @@ export function bindComposer() {
       option.append(dotIcon(id, "mention-avatar"), element("span", name));
       option.addEventListener("mousedown", (event) => event.preventDefault());
       option.onclick = () => {
-        if (!editor.contains(node)) return;
+        if (!editor.contains(node) || start > node.length || end > node.length) {
+          closePicker();
+          return;
+        }
         const chip = element("span", undefined, "composer-mention");
         chip.contentEditable = "false";
         chip.dataset.member = id;
@@ -267,19 +383,22 @@ export function bindComposer() {
       const generation = state.generation;
       let autoRoute;
       let routeKey;
-      if (group && !parsed.mentions.length && !state.handoff && !state.evidenceFrom && !state.resumeSource) {
+      if (group && !parsed.mentions.length && !state.evidenceFrom && !state.resumeSource) {
         routingFeedback.textContent = "正在选择合适的 Dot…";
         routingFeedback.hidden = false;
         try {
           const routed = await whileSending(() => submitAction(
-            "/api/groups/" + group.id + "/route", { message: prompt, taskID: state.task?.id }, { retain: true },
+            "/api/groups/" + encodeURIComponent(group.id) + "/route", { message: prompt, taskID: state.task?.id }, { retain: true },
           ));
           autoRoute = routed.result;
           routeKey = routed.key;
         } finally {
           if (generation === state.generation) routingFeedback.hidden = true;
         }
-        if (generation !== state.generation || readDraft() !== originalPrompt) return;
+        if (generation !== state.generation || readDraft() !== originalPrompt) {
+          if (routeKey) acknowledgeAction(routeKey);
+          return;
+        }
         if (autoRoute.action === "clarify") {
           acknowledgeAction(routeKey);
           routingFeedback.replaceChildren(element("span", "你希望哪位 Dot 接手？"), ...groupMembers().map(({ id, name }) =>
@@ -321,7 +440,11 @@ export function bindComposer() {
       const create = (resumeInput) => whileSending(async () => {
         if (githubLink) {
           const { repository } = await submitAction("/api/repositories", { path: githubLink });
-          if (generation !== state.generation) return;
+          if (generation !== state.generation) {
+            if (routeKey) acknowledgeAction(routeKey);
+            return;
+          }
+          await bootstrap();
           repositoryID = repository.id;
           if (prompt === githubLink) prompt = "分析这个 GitHub 仓库在指定提交中的主要内容，给出源码依据。";
         }
@@ -333,23 +456,34 @@ export function bindComposer() {
           ...repositoryOptions,
           customDotID: mode === "chat" ? recipient : undefined,
           groupID: group?.id,
-          handoffFrom: state.handoff || undefined,
           evidenceFrom: state.evidenceFrom || undefined,
         }, { retain: true });
-        if (generation !== state.generation) return;
+        acknowledgeAction(key);
+        if (generation !== state.generation) {
+          if (routeKey) acknowledgeAction(routeKey);
+          return;
+        }
         if (!state.tasks.some(({ id }) => id === task.id)) state.tasks.unshift(task);
         await openTask(task.id);
-        if (state.task?.id !== task.id) return;
-        acknowledgeAction(key);
+        if (state.task?.id !== task.id) {
+          if (routeKey) acknowledgeAction(routeKey);
+          return;
+        }
         if (githubLink) $("repo").value = repositoryID;
         await start(task.id, undefined, undefined, mentionOptions);
         if (routeKey) acknowledgeAction(routeKey);
       });
       const source = mode === "resume" ? state.resumeSource : undefined;
       if (!source) return create();
-      openResumeQuestionnaire(source, (fields) => create({
-        ...fields, sourceTaskID: source.sourceTaskID, sourceRunID: source.sourceRunID,
-      }));
+      openResumeQuestionnaire(source, async (fields) => {
+        state.resumeSource = null;
+        $("handoff-note").textContent = "";
+        await create({ ...fields, sourceTaskID: source.sourceTaskID, sourceRunID: source.sourceRunID });
+      }, () => {
+        if (routeKey) acknowledgeAction(routeKey);
+        state.resumeSource = null;
+        $("handoff-note").textContent = "";
+      });
     });
   };
 }

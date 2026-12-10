@@ -14,10 +14,17 @@
         <div>
           <a class="workspace-back" href="/">← 返回工作台</a>
           <h1>运行观测</h1>
-          <p>Langfuse 全部已记录运行 · Token 统计基于真实模型调用</p>
         </div>
         <div class="manga-mascot" aria-hidden="true"><span>✦</span><b>•ᴗ•</b><span>✧</span></div>
-        <button id="refresh" type="button">刷新</button>
+        <div class="overview-controls">
+          <label for="dashboard-days">统计范围</label>
+          <select id="dashboard-days">
+            <option value="1">最近 24 小时</option>
+            <option value="7" selected>最近 7 天</option>
+            <option value="30">最近 30 天</option>
+          </select>
+          <button id="refresh" type="button">刷新</button>
+        </div>
       </header>
       <p id="run-status" role="status"></p>
       <div id="dashboard" hidden>
