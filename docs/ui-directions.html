@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Personal Dot · 工作台方向稿</title>
+<style>
+  :root {
+    color-scheme: light;
+    --ink: #1a1a1a;
+    --paper: #fffdf5;
+    --white: #fff;
+    --blue: #3366ff;
+    --yellow: #ffcc00;
+    --red: #ff3333;
+    --muted: #565553;
+    font: 15px/1.55 "DM Sans", "Microsoft YaHei", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--ink); background: #eeeae0; }
+  h1, h2, h3, p { margin: 0; }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  button:focus-visible { outline: 3px solid var(--blue); outline-offset: 3px; }
+  .page { max-width: 1460px; margin: auto; padding: 32px clamp(16px, 4vw, 56px) 44px; }
+  .masthead { display: flex; flex-wrap: wrap; gap: 12px; align-items: baseline; justify-content: space-between; }
+  .masthead h1 { font-size: clamp(24px, 4vw, 40px); letter-spacing: -.04em; }
+  .masthead p, .note { color: var(--muted); }
+  .choices { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 20px 0 14px; }
+  .choices button {
+    border: 2px solid var(--ink); background: var(--white); padding: 10px 14px;
+    text-align: left; box-shadow: 3px 3px var(--ink); font-weight: 850;
+  }
+  .choices button[aria-pressed="true"] { background: var(--yellow); }
+  .choices small { display: block; font-weight: 500; }
+  .note { margin-bottom: 14px; }
+  .frame { border: 3px solid var(--ink); box-shadow: 6px 6px var(--ink); background: var(--paper); }
+  .frame[hidden] { display: none; }
+  .punch {
+    display: inline-flex; align-items: center; justify-content: center; padding: 8px 12px;
+    border: 2px solid var(--ink); box-shadow: 3px 3px var(--ink); background: var(--yellow);
+    font-weight: 850;
+  }
+  .mark {
+    display: inline-grid; width: 34px; height: 34px; place-items: center;
+    flex: none; border: 2px solid var(--ink); font-size: 14px; font-weight: 900;
+    background: var(--yellow);
+  }
+  .mark.review { background: var(--blue); color: var(--white); }
+  .entry { display: flex; align-items: center; gap: 10px; padding: 8px 0; }
+  .entry span:last-child { min-width: 0; }
+  .entry small { display: block; color: var(--muted); }
+  .section-name { border-bottom: 2px solid var(--ink); padding-bottom: 4px; margin: 20px 0 4px; font-size: 13px; }
+  .brand { font: 900 24px/1.1 "Archivo Black", "Arial Black", sans-serif; letter-spacing: -.06em; }
+  .a-layout { display: grid; min-height: 480px; grid-template-columns: minmax(152px, .85fr) minmax(0, 2.7fr) minmax(160px, .85fr); }
+  .a-rail, .a-detail { background: var(--white); padding: 20px 15px; }
+  .a-rail { border-right: 2px solid var(--ink); }
+  .a-detail { border-left: 2px solid var(--ink); }
+  .a-main { display: grid; grid-template-rows: auto 1fr auto; min-width: 0; }
+  .a-head { border-bottom: 2px solid var(--ink); padding: 16px 20px; background: var(--blue); color: var(--white); }
+  .a-body { display: grid; align-content: start; gap: 16px; padding: 20px; }
+  .bubble { padding: 12px 14px; border: 2px solid var(--ink); background: var(--white); box-shadow: 3px 3px var(--ink); }
+  .bubble.me { background: #fff2ae; justify-self: end; }
+  .bubble strong { display: block; margin-bottom: 3px; }
+  .composer { display: flex; align-items: center; justify-content: space-between; gap: 10px; border-top: 2px solid var(--ink); padding: 14px 18px; background: var(--white); }
+  .composer span:first-child { color: var(--muted); }
+  .receipt { padding: 8px 0; border-bottom: 1px solid var(--ink); }
+  .receipt strong { display: block; }
+  .b-paper { padding: 24px clamp(16px, 4vw, 50px) 32px; }
+  .b-banner { display: flex; align-items: end; justify-content: space-between; gap: 12px; padding-bottom: 12px; border-bottom: 5px double var(--ink); }
+  .b-banner h2 { font-size: clamp(32px, 6vw, 66px); line-height: 1.1; letter-spacing: -.07em; }
+  .b-banner p { margin-top: 6px; }
+  .b-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 24px; margin-top: 20px; }
+  .b-feature {
+    align-self: stretch; padding: 20px; border: 2px solid var(--ink); box-shadow: 4px 4px var(--ink);
+    background: radial-gradient(circle, #dad2a7 1px, transparent 1.1px) 0 0/9px 9px, #fff3bb;
+  }
+  .b-feature h3 { font-size: clamp(22px, 3vw, 35px); line-height: 1.18; margin-bottom: 9px; }
+  .b-feature p { background: var(--paper); padding: 8px; max-width: max-content; margin: 12px 0; }
+  .b-columns h3 { font-size: 13px; border-bottom: 2px solid var(--ink); padding-bottom: 4px; }
+  .b-columns .entry + .entry { border-top: 1px solid #898677; }
+  .b-rooms { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; padding-top: 14px; margin-top: 24px; border-top: 2px solid var(--ink); }
+  .b-rooms h3 { font-size: 13px; }
+  .c-layout { display: grid; grid-template-columns: minmax(150px, .85fr) minmax(0, 3fr); min-height: 480px; }
+  .c-rail { background: var(--white); border-right: 2px solid var(--ink); padding: 20px 15px; }
+  .c-room { display: grid; grid-template-rows: auto 1fr auto; min-width: 0; }
+  .c-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; background: var(--yellow); padding: 14px 20px; border-bottom: 2px solid var(--ink); }
+  .participants { display: flex; gap: 6px; }
+  .c-body { display: grid; align-content: start; gap: 16px; max-width: 760px; width: 100%; margin: 0 auto; padding: 18px 22px; }
+  .c-line { display: flex; gap: 12px; align-items: start; }
+  .c-line.mine { flex-direction: row-reverse; }
+  .c-line.mine .bubble { background: #fff2ae; }
+  .c-line .bubble { border-radius: 0 12px 12px 12px; }
+  .c-line.mine .bubble { border-radius: 12px 0 12px 12px; }
+  .c-composer { justify-content: start; }
+  .c-composer span:nth-child(2) { flex: 1; }
+  .mention { font-weight: 850; color: #1746bd; }
+  @media (max-width: 740px) {
+    .a-layout { grid-template-columns: minmax(120px, 1fr) minmax(0, 3fr); }
+    .a-detail { grid-column: 1 / -1; border-left: 0; border-top: 2px solid var(--ink); }
+    .b-grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 490px) {
+    .choices button { padding: 7px; }
+    .a-layout, .c-layout { grid-template-columns: minmax(0, 1fr); }
+    .a-rail, .c-rail { border-right: 0; border-bottom: 2px solid var(--ink); }
+    .a-rail .entry, .c-rail .entry { display: inline-flex; margin-right: 12px; }
+    .entry small { display: none; }
+    .c-body, .a-body { padding: 13px; }
+    .composer { padding: 12px; }
+  }
+</style>
+</head>
+<body>
+<main class="page">
+  <header class="masthead">
+    <h1>Personal Dot 工作台方向稿</h1>
+    <p>切换方向查看整页布局。对话和任务为示例。</p>
+  </header>
+  <nav class="choices" aria-label="设计方向">
+    <button type="button" aria-pressed="true" aria-controls="direction-a" data-direction="a">A · 任务工作台<small>打开一项任务</small></button>
+    <button type="button" aria-pressed="false" aria-controls="direction-b" data-direction="b">B · 总览首页<small>先看待办，再进入</small></button>
+    <button type="button" aria-pressed="false" aria-controls="direction-c" data-direction="c">C · 群聊优先<small>进入房间后点名 Dot</small></button>
+  </nav>
+  <p class="note" id="direction-note">任务对话和查证回执并排，适合边看回复边核对证据。</p>
+  <section class="frame a-layout" id="direction-a" aria-label="A · 任务工作台">
+    <aside class="a-rail">
+      <div class="brand">Personal Dot</div>
+      <h3 class="section-name">会话</h3>
+      <div class="entry"><span class="mark">群</span><span>开发讨论</span></div>
+      <h3 class="section-name">可用 Dot</h3>
+      <div class="entry"><span class="mark">筑</span><span>筑码<small>查证与受控修改</small></span></div>
+      <div class="entry"><span class="mark review">复</span><span>面试复盘<small>点评与复练</small></span></div>
+    </aside>
+    <div class="a-main">
+      <header class="a-head"><h2>接口超时查证</h2><p>开发讨论 / 筑码</p></header>
+      <div class="a-body">
+        <div class="bubble me"><strong>你</strong>帮我确认接口超时后会不会重试。</div>
+        <div class="bubble"><strong>筑码</strong>请求超时后会重试一次。我把对应的源码位置放到了右侧。</div>
+      </div>
+      <div class="composer"><span>在当前任务中继续提问</span><span class="punch">发送 ↵</span></div>
+    </div>
+    <aside class="a-detail"><h3>任务回执</h3><div class="receipt"><strong>状态</strong>查证完成</div><div class="receipt"><strong>证据</strong><code>client.ts:42</code></div><div class="receipt"><strong>仓库版本</strong><code>HEAD</code></div></aside>
+  </section>
+  <section class="frame b-paper" id="direction-b" aria-label="B · 总览首页" hidden>
+    <header class="b-banner"><div><div class="brand">Personal Dot</div><h2>工作台总览</h2></div><span class="punch">＋ 新建任务</span></header>
+    <div class="b-grid">
+      <article class="b-feature"><h3>待办<br>接口超时查证</h3><p>筑码已提交查证回执。</p><span class="punch">查看回执 →</span></article>
+      <section class="b-columns"><h3>可用 Dot</h3><div class="entry"><span class="mark">筑</span><span><strong>筑码</strong><small>固定版本查证与受控修改</small></span></div><div class="entry"><span class="mark review">复</span><span><strong>面试复盘</strong><small>引用原话给点评与复练题</small></span></div></section>
+    </div>
+    <nav class="b-rooms" aria-label="会话示例"><h3>会话入口</h3><span>开发讨论 ↗</span><span>面试练习 ↗</span></nav>
+  </section>
+  <section class="frame c-layout" id="direction-c" aria-label="C · 群聊优先" hidden>
+    <aside class="c-rail">
+      <div class="brand">Personal Dot</div>
+      <h3 class="section-name">群聊</h3>
+      <div class="entry"><span class="mark">群</span><span><strong>开发与面试</strong></span></div>
+      <h3 class="section-name">可用 Dot</h3>
+      <div class="entry"><span class="mark">筑</span><span>筑码</span></div>
+      <div class="entry"><span class="mark review">复</span><span>面试复盘</span></div>
+    </aside>
+    <div class="c-room">
+      <header class="c-head"><h2>开发与面试</h2><div class="participants" aria-label="房间成员"><span class="mark">筑</span><span class="mark review">复</span></div></header>
+      <div class="c-body">
+        <div class="c-line mine"><div class="bubble"><strong>你</strong><span class="mention">@筑码</span> 接口超时后会重试吗？</div></div>
+        <div class="c-line"><span class="mark">筑</span><div class="bubble"><strong>筑码</strong>会重试一次。源码在 <code>client.ts:42</code>。</div></div>
+        <div class="c-line mine"><div class="bubble"><strong>你</strong><span class="mention">@面试复盘</span> 基于这个实现给我一道复练题。</div></div>
+        <div class="c-line"><span class="mark review">复</span><div class="bubble"><strong>面试复盘</strong>如果请求已经成功，但响应超时了，怎样避免重试导致重复写入？</div></div>
+      </div>
+      <div class="composer c-composer"><span class="mention">@ Dot</span><span>在群里发消息</span><span class="punch">发送 ↵</span></div>
+    </div>
+  </section>
+</main>
+<script>
+  const notes = {
+    a: "任务对话和查证回执并排，适合边看回复边核对证据。",
+    b: "首页把待办、会话和 Dot 集中展示，点进任务后再展开对话。",
+    c: "房间里的消息按时间排列，可以在同一个房间里点名不同 Dot。",
+  };
+  const choices = document.querySelectorAll("[data-direction]");
+  const note = document.querySelector("#direction-note");
+  for (const button of choices) {
+    button.addEventListener("click", () => {
+      for (const choice of choices) {
+        const selected = choice === button;
+        choice.setAttribute("aria-pressed", String(selected));
+        document.getElementById(choice.getAttribute("aria-controls")).hidden = !selected;
+      }
+      note.textContent = notes[button.dataset.direction];
+    });
+  }
+</script>
+</body>
+</html>

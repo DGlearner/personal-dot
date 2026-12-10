@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>面试复盘 Dot · 三个设计方向</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root { --ink:#1b1d1c; --paper:#f4f0e8; --line:#cbc5b8; --muted:#77736a; --signal:#d7583f; --blue:#285f73; --green:#4f6d56; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:#dcd8cf; color:var(--ink); font-family:"Instrument Sans", sans-serif; }
+    button { font:inherit; cursor:pointer; }
+    .masthead { padding:26px 5vw 20px; background:#171918; color:#f5f0e8; display:flex; justify-content:space-between; align-items:end; gap:30px; }
+    .masthead h1 { margin:0; font-family:"Barlow Condensed",sans-serif; font-size:clamp(38px,6vw,84px); line-height:.86; letter-spacing:-.025em; text-transform:uppercase; }
+    .masthead p { max-width:410px; margin:0 0 4px; color:#bdb8ad; font-size:14px; line-height:1.55; }
+    .tabs { position:sticky; top:0; z-index:3; display:flex; padding:12px 5vw; gap:8px; background:#171918; border-top:1px solid #383a36; }
+    .tabs button { border:1px solid #5b5d58; background:transparent; color:#d8d2c8; padding:9px 14px; letter-spacing:.08em; font-size:12px; text-transform:uppercase; }
+    .tabs button.active { background:#f5f0e8; color:#171918; border-color:#f5f0e8; }
+    .direction { display:none; padding:38px 5vw 70px; min-height:calc(100vh - 146px); }
+    .direction.active { display:block; }
+    .direction-head { display:flex; justify-content:space-between; align-items:start; gap:24px; margin-bottom:28px; }
+    .direction-kicker { color:var(--signal); font:600 12px "IBM Plex Mono", monospace; letter-spacing:.14em; text-transform:uppercase; }
+    .direction h2 { margin:6px 0 8px; font-family:"Barlow Condensed", sans-serif; font-size:54px; line-height:.9; letter-spacing:-.02em; text-transform:uppercase; }
+    .direction-head p { max-width:500px; margin:0; color:#55534d; line-height:1.55; }
+    .stamp { border:1px solid #8a857b; padding:11px 13px; font:500 11px "IBM Plex Mono",monospace; color:#55534d; white-space:nowrap; }
+    .grid { display:grid; grid-template-columns:1.2fr .8fr; gap:14px; }
+    .panel { background:var(--paper); border:1px solid var(--line); padding:18px; }
+    .panel.dark { background:#202321; color:#eee9df; border-color:#202321; }
+    .panel h3 { margin:0 0 16px; font:600 12px "IBM Plex Mono",monospace; letter-spacing:.1em; text-transform:uppercase; }
+    .eyebrow { color:var(--muted); font:500 11px "IBM Plex Mono",monospace; text-transform:uppercase; letter-spacing:.06em; }
+    .flow { display:grid; gap:0; margin-top:4px; }
+    .step { position:relative; display:grid; grid-template-columns:30px 1fr auto; gap:10px; align-items:start; padding:13px 0; border-top:1px solid var(--line); }
+    .step:last-child { border-bottom:1px solid var(--line); }
+    .num { width:24px; height:24px; display:grid; place-items:center; border:1px solid currentColor; font:500 11px "IBM Plex Mono",monospace; }
+    .step strong { display:block; font-size:14px; margin-bottom:4px; }
+    .step span { color:var(--muted); font-size:12px; line-height:1.45; }
+    .chip { padding:4px 6px; border:1px solid var(--line); color:var(--muted); font:500 10px "IBM Plex Mono",monospace; white-space:nowrap; }
+    .score { display:flex; gap:4px; align-items:end; height:72px; border-bottom:1px solid var(--line); padding-bottom:8px; }
+    .bar { width:18%; background:var(--blue); height:var(--h); }
+    .bar:nth-child(2){background:var(--signal)} .bar:nth-child(3){background:var(--green)} .bar:nth-child(4){background:#a89977}
+    .score-labels { display:flex; justify-content:space-between; color:var(--muted); font:10px "IBM Plex Mono",monospace; margin-top:8px; }
+    .metric { display:flex; justify-content:space-between; padding:12px 0; border-bottom:1px solid var(--line); font-size:13px; }
+    .metric b { font:600 20px "Barlow Condensed",sans-serif; }
+    .quote { padding:16px; border-left:3px solid var(--signal); background:#ebe5da; font-size:18px; line-height:1.35; }
+    .quote small { display:block; margin-top:12px; color:var(--muted); font:11px "IBM Plex Mono",monospace; }
+    .code { background:#171918; padding:15px; color:#d9d4ca; font:12px/1.6 "IBM Plex Mono",monospace; white-space:pre-wrap; }
+    .code .hot { color:#f19b72; } .code .ok { color:#9bc38d; } .code .dim { color:#7f847c; }
+    .wide { grid-column:1/-1; }
+    .legend { display:flex; gap:16px; flex-wrap:wrap; margin-top:13px; color:var(--muted); font:10px "IBM Plex Mono",monospace; }
+    .legend i { display:inline-block; width:9px; height:9px; margin-right:5px; background:var(--signal); }
+    .legend i.blue{background:var(--blue)} .legend i.green{background:var(--green)} .legend i.grey{background:#a89977}
+
+    /* Direction 02 */
+    .d2 { background:#e6edf0; color:#1b2b32; }
+    .d2 .panel { background:#f7faf9; border-color:#c4d2d4; box-shadow:0 2px 0 rgba(39,72,80,.08); }
+    .d2 .direction-kicker { color:#b94f39; }
+    .d2 .step { border-color:#c4d2d4; }
+    .d2 .chip { border-color:#b8cbd0; color:#47707a; }
+    .d2 .quote { background:#e1ecee; border-color:#b94f39; }
+    .d2 .code { background:#1a2c32; }
+    .d2 .bar { background:#477b87; } .d2 .bar:nth-child(2){background:#c96b53} .d2 .bar:nth-child(3){background:#73936f}
+    .d2 .panel h3 { color:#47707a; }
+
+    /* Direction 03 */
+    .d3 { background:#272424; color:#eee9df; }
+    .d3 .direction-head p, .d3 .eyebrow, .d3 .step span, .d3 .metric, .d3 .score-labels { color:#a39b8f; }
+    .d3 .stamp { color:#cfc7b9; border-color:#6d655c; }
+    .d3 .panel { background:#302d2c; border-color:#4b4540; }
+    .d3 .panel.dark { background:#141514; border-color:#141514; }
+    .d3 .step, .d3 .metric, .d3 .score { border-color:#4b4540; }
+    .d3 .chip { border-color:#625b54; color:#aaa196; }
+    .d3 .quote { background:#3b3531; }
+    .d3 .code { background:#111211; }
+    .d3 .direction-kicker { color:#ee9870; }
+    .d3 .bar { background:#d27753; } .d3 .bar:nth-child(2){background:#e5bb6d} .d3 .bar:nth-child(3){background:#89a47e}
+    @media(max-width:850px){ .masthead,.direction-head{display:block}.masthead p{margin-top:18px}.stamp{display:inline-block;margin-top:18px}.grid{grid-template-columns:1fr}.wide{grid-column:auto} }
+  </style>
+</head>
+<body>
+  <header class="masthead">
+    <div><div class="eyebrow" style="color:#aaa59b">PERSONAL DOT / DESIGN EXPLORATION 01</div><h1>Interview<br>Review</h1></div>
+    <p>把「一段录音」变成可核对的面试问题、回答证据、点评、复练和评测结果。三种方向共享一条数据链，差别在于使用者先看到什么。</p>
+  </header>
+  <nav class="tabs" aria-label="设计方向">
+    <button class="active" data-tab="d1">01 · Trace / 证据追踪</button>
+    <button data-tab="d2">02 · Lab / 复盘实验室</button>
+    <button data-tab="d3">03 · Console / 运行控制台</button>
+  </nav>
+
+  <main>
+    <section id="d1" class="direction active">
+      <div class="direction-head"><div><div class="direction-kicker">Direction 01 · by-the-book</div><h2>先证明，再点评</h2><p>以证据链为主界面。每个判断都能回到音频片段、转写原文或结构化问题，适合需要复盘可信度和审阅数据质量的工作流。</p></div><div class="stamp">PRIMARY OBJECT · EVIDENCE GRAPH</div></div>
+      <div class="grid">
+        <section class="panel"><h3>01 / data layer · 从录音到可评估对象</h3><div class="flow">
+          <div class="step"><div class="num">A</div><div><strong>音频 / 视频原件</strong><span>source_id · duration · speaker_map · checksum</span></div><div class="chip">immutable</div></div>
+          <div class="step"><div class="num">B</div><div><strong>转写与说话人分段</strong><span>segment_id · speaker · start/end · confidence</span></div><div class="chip">raw + normalized</div></div>
+          <div class="step"><div class="num">C</div><div><strong>问题 / 回答 / 追问单元</strong><span>question_id · answer_ids · completeness · ambiguity</span></div><div class="chip">derived</div></div>
+          <div class="step"><div class="num">D</div><div><strong>点评与复练目标</strong><span>claim · quote_span · gap · practice_prompt</span></div><div class="chip">reviewable</div></div>
+        </div><div class="legend"><span><i></i>可回溯引用</span><span><i class="blue"></i>模型派生</span><span><i class="green"></i>人工确认</span></div></section>
+        <section class="panel dark"><h3>evidence object</h3><div class="quote">「请求已经成功，但响应超时了，我会重试。」<small>Q-014 / answer_01 · 00:18.240–00:25.910</small></div><div class="metric"><span>问题完整度</span><b>3 / 4</b></div><div class="metric"><span>引用覆盖率</span><b>100%</b></div><div class="metric"><span>待确认歧义</span><b style="color:#f19b72">01</b></div></section>
+        <section class="panel wide"><h3>02 / runtime · plan → tool call → action → receipt</h3><div class="code"><span class="dim">PLAN</span> 识别 Q-014 → 找到候选人回答 → 检查是否回答幂等性 → 生成点评
+<span class="hot">TOOL</span>  split_transcript({ source_id, speaker_map })
+<span class="hot">TOOL</span>  link_answer({ question_id: "Q-014", segment_ids: ["S19","S20"] })
+<span class="hot">ACTION</span> record_review({ quote_span, gap: "缺少重复写入保护", practice_prompt })
+<span class="ok">RECEIPT</span> { review_id, citations: [S19,S20], status: "ready_for_practice" }</div></section>
+        <section class="panel"><h3>03 / harness · 可控执行边界</h3><div class="metric"><span>最大模型回合</span><b>8</b></div><div class="metric"><span>工具调用上限</span><b>16</b></div><div class="metric"><span>每次 action 必须有</span><b>引用</b></div></section>
+        <section class="panel"><h3>04 / eval · 先测数据，再测回答</h3><div class="score"><div class="bar" style="--h:78%"></div><div class="bar" style="--h:64%"></div><div class="bar" style="--h:91%"></div><div class="bar" style="--h:52%"></div></div><div class="score-labels"><span>split</span><span>link</span><span>quote</span><span>practice</span></div><div class="metric"><span>核心指标</span><b>F1 / CER / Recall</b></div></section>
+      </div>
+    </section>
+
+    <section id="d2" class="direction d2">
+      <div class="direction-head"><div><div class="direction-kicker">Direction 02 · learning loop</div><h2>像实验室一样复练</h2><p>以「一次能力实验」为主界面。用户先看到自己在回答什么，再看到下一次实验怎样证明改善，适合个人训练和面试教练场景。</p></div><div class="stamp">PRIMARY OBJECT · SKILL LOOP</div></div>
+      <div class="grid">
+        <section class="panel"><h3>session 014 · 幂等性与超时</h3><div class="flow"><div class="step"><div class="num">01</div><div><strong>原始问题</strong><span>响应超时后重试，如何避免重复写入？</span></div><div class="chip">00:18</div></div><div class="step"><div class="num">02</div><div><strong>我的回答</strong><span>重试，但没有说明幂等键、状态查询或服务端去重。</span></div><div class="chip">gap found</div></div><div class="step"><div class="num">03</div><div><strong>下一次实验</strong><span>用三句话讲清幂等键、超时边界和重复请求处理。</span></div><div class="chip">practice</div></div></div></section>
+        <section class="panel"><h3>skill profile</h3><div class="metric"><span>回答结构</span><b>72</b></div><div class="metric"><span>边界意识</span><b style="color:#b94f39">48</b></div><div class="metric"><span>证据意识</span><b>61</b></div><div class="metric"><span>趋势</span><b style="color:#73936f">↗ +9</b></div></section>
+        <section class="panel wide"><h3>runtime loop · 一次只推进一个学习目标</h3><div class="code"><span class="dim">STATE</span>  transcript_ready → question_linked → answer_scored → practice_issued
+<span class="hot">PLAN</span>  先补齐缺失回答，再判断结构，不同时追踪 3 个弱点
+<span class="hot">ACTION</span> ask_user("请补充你当时的回答") / issue_practice(target="boundary")
+<span class="ok">CHECK</span> 用户提交复练答案后，比较 rubric 前后项并生成 delta</div></section>
+        <section class="panel"><h3>eval set · 教练可读的标注</h3><div class="metric"><span>问题是否完整</span><b>yes/no</b></div><div class="metric"><span>回答是否挂接正确</span><b>exact</b></div><div class="metric"><span>弱点标签一致性</span><b>κ</b></div><div class="metric"><span>复练是否针对弱点</span><b>judge</b></div></section>
+        <section class="panel"><h3>practice receipt</h3><div class="quote">「如果请求已落库但客户端超时，你会如何设计幂等键和状态查询？」<small>target_gap · duplicate_write_protection</small></div></section>
+      </div>
+    </section>
+
+    <section id="d3" class="direction d3">
+      <div class="direction-head"><div><div class="direction-kicker">Direction 03 · technical deep dive</div><h2>像运行控制台一样审计</h2><p>以 Dot 的 plan、tool call、harness 和 action 为主角。适合你继续完善 runtime，实现可观测、可重放、可回归的工程工作台。</p></div><div class="stamp">PRIMARY OBJECT · RUN TRACE</div></div>
+      <div class="grid">
+        <section class="panel dark"><h3>run r_8f2a · executing</h3><div class="flow"><div class="step"><div class="num">P</div><div><strong>plan</strong><span>分离 speaker → 聚合问题 → 校验回答完整度</span></div><div class="chip">12 ms</div></div><div class="step"><div class="num">T</div><div><strong>tool call</strong><span>segment_transcript / link_turns</span></div><div class="chip">2 / 16</div></div><div class="step"><div class="num">H</div><div><strong>harness</strong><span>schema · budget · retry · citation guard</span></div><div class="chip">pass</div></div><div class="step"><div class="num">A</div><div><strong>action</strong><span>record_review → emit receipt</span></div><div class="chip">queued</div></div></div></section>
+        <section class="panel"><h3>eval dashboard</h3><div class="score"><div class="bar" style="--h:88%"></div><div class="bar" style="--h:75%"></div><div class="bar" style="--h:61%"></div><div class="bar" style="--h:94%"></div></div><div class="score-labels"><span>Q recall</span><span>turn F1</span><span>quote</span><span>schema</span></div><div class="metric"><span>失败样本回放</span><b>07</b></div><div class="metric"><span>需人工 adjudicate</span><b style="color:#e5bb6d">03</b></div></section>
+        <section class="panel wide"><h3>eval protocol · 从测评集到报告</h3><div class="code"><span class="ok">DATASET</span>  120 段录音 · 4 类岗位 · 3 种噪声 · 双人标注 + adjudication
+<span class="hot">TASK A</span>  问题召回率 = 命中的 gold question / gold question 总数
+<span class="hot">TASK B</span>  问题边界 F1 = boundary span precision / recall / F1
+<span class="hot">TASK C</span>  回答挂接准确率 = exact question-answer link accuracy
+<span class="hot">TASK D</span>  点评引用准确率 = quote span exact match + citation entailment
+<span class="ok">REPORT</span>  按音频、岗位、噪声、说话人重叠率分桶，保留失败样本可重放</div></section>
+        <section class="panel"><h3>harness gates</h3><div class="metric"><span>schema valid</span><b>✓</b></div><div class="metric"><span>quote in source</span><b>✓</b></div><div class="metric"><span>no orphan answer</span><b style="color:#e5bb6d">!</b></div><div class="metric"><span>budget / timeout</span><b>✓</b></div></section>
+        <section class="panel"><h3>replay controls</h3><div class="metric"><span>固定输入版本</span><b>ds-v03</b></div><div class="metric"><span>模型配置</span><b>cfg-12</b></div><div class="metric"><span>重放失败样本</span><b>▶</b></div><div class="metric"><span>导出 JSONL</span><b>↓</b></div></section>
+      </div>
+    </section>
+  </main>
+  <script>
+    document.querySelectorAll('[data-tab]').forEach(button => button.addEventListener('click', () => {
+      document.querySelectorAll('[data-tab]').forEach(node => node.classList.toggle('active', node === button));
+      document.querySelectorAll('.direction').forEach(node => node.classList.toggle('active', node.id === button.dataset.tab));
+    }));
+  </script>
+</body>
+</html>

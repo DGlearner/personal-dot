@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>面试复盘 Dot · 文本拆分与长期记忆</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root { --ink:#1e2420; --paper:#f5f1e8; --surface:#fffdf8; --line:#d5cec0; --muted:#77736a; --accent:#c8533d; --blue:#477783; --green:#617c58; }
+    * { box-sizing:border-box; } body { margin:0; background:#e3dfd5; color:var(--ink); font-family:"Instrument Sans", sans-serif; }
+    button, input, textarea { font:inherit; } button { cursor:pointer; }
+    header { padding:24px 4vw 20px; background:#1d211e; color:#f7f2e9; display:flex; align-items:end; justify-content:space-between; gap:24px; }
+    header h1 { margin:2px 0 0; font:700 clamp(42px,6vw,76px)/.88 "Barlow Condensed",sans-serif; letter-spacing:-.02em; text-transform:uppercase; }
+    header p { max-width:440px; margin:0 0 3px; color:#bbb8af; font-size:13px; line-height:1.5; }
+    .eyebrow { color:#a6a197; font:500 11px "IBM Plex Mono",monospace; letter-spacing:.12em; text-transform:uppercase; }
+    nav { display:flex; gap:8px; padding:11px 4vw; background:#1d211e; border-top:1px solid #3d413c; }
+    nav button { border:1px solid #61665f; color:#ded8cb; background:transparent; padding:8px 12px; font-size:11px; letter-spacing:.08em; text-transform:uppercase; }
+    nav button.active { color:#1d211e; background:#f7f2e9; border-color:#f7f2e9; }
+    main { padding:28px 4vw 58px; } .stage { display:none; } .stage.active { display:block; }
+    .stage-head { display:flex; align-items:start; justify-content:space-between; gap:20px; margin-bottom:22px; } .stage-head h2 { margin:5px 0 7px; font:700 44px/.9 "Barlow Condensed",sans-serif; text-transform:uppercase; }
+    .stage-head p { max-width:560px; margin:0; color:#5d5a52; line-height:1.5; font-size:14px; }
+    .stamp { padding:10px 12px; border:1px solid #938e84; color:#5d5a52; font:500 10px "IBM Plex Mono",monospace; white-space:nowrap; }
+    .layout { display:grid; grid-template-columns:1.1fr 1.25fr .8fr; gap:12px; align-items:start; }
+    .panel { background:var(--surface); border:1px solid var(--line); padding:16px; } .panel h3 { margin:0 0 14px; font:600 11px "IBM Plex Mono",monospace; letter-spacing:.1em; text-transform:uppercase; }
+    textarea { width:100%; min-height:445px; resize:vertical; border:1px solid var(--line); background:#fbf8f1; color:var(--ink); padding:13px; line-height:1.6; font-size:13px; }
+    input { width:100%; border:1px solid var(--line); background:#fbf8f1; padding:10px 11px; color:var(--ink); outline:none; } input:focus, textarea:focus { border-color:var(--accent); }
+    .actions { display:flex; gap:8px; margin-top:11px; } .primary { border:1px solid var(--accent); background:var(--accent); color:#fffaf2; padding:10px 13px; } .quiet { border:1px solid var(--line); background:transparent; padding:10px 13px; color:#5d5a52; }
+    .helper { color:var(--muted); font-size:11px; line-height:1.45; margin:10px 0 0; }
+    .turn { border-top:1px solid var(--line); padding:13px 0 11px; } .turn:first-of-type { border-top:0; padding-top:0; } .turn-top { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:6px; }
+    .turn-top strong { font-size:12px; } .turn-top span { color:var(--muted); font:10px "IBM Plex Mono",monospace; } .turn p { margin:0; line-height:1.5; font-size:13px; } .turn small { display:block; margin-top:6px; color:var(--muted); font-size:10px; }
+    .tag { display:inline-block; padding:3px 5px; border:1px solid #b4c8ca; color:var(--blue); font:500 10px "IBM Plex Mono",monospace; } .tag.warn { border-color:#dfb8aa; color:var(--accent); }
+    .check { display:flex; gap:8px; align-items:flex-start; padding:11px 0; border-top:1px solid var(--line); font-size:12px; line-height:1.45; } .check input { width:auto; margin-top:2px; accent-color:var(--green); }
+    .memory-card { padding:13px 0; border-top:1px solid var(--line); } .memory-card:first-of-type { border-top:0; padding-top:0; } .memory-card strong { display:block; font-size:14px; margin-bottom:4px; } .memory-card small { color:var(--muted); font-size:11px; line-height:1.4; }
+    .search { display:flex; gap:8px; margin-bottom:15px; } .search input { flex:1; } .search button { border:1px solid var(--line); background:var(--ink); color:#fff; padding:9px 11px; }
+    .result { display:flex; justify-content:space-between; align-items:start; gap:12px; padding:13px 0; border-top:1px solid var(--line); } .result strong { font-size:13px; } .result p { margin:5px 0 0; color:var(--muted); font-size:11px; line-height:1.4; } .result button { border:0; background:transparent; color:var(--accent); font:500 11px "IBM Plex Mono",monospace; white-space:nowrap; }
+    .notice { display:none; margin-top:12px; padding:11px; border-left:3px solid var(--green); background:#edf0e8; color:#4d6046; font-size:12px; line-height:1.45; } .notice.show { display:block; }
+    .replay { display:none; margin-top:14px; border-top:1px solid var(--line); padding-top:14px; } .replay.show { display:block; } .replay h4 { margin:0 0 8px; font-size:13px; } .replay textarea { min-height:120px; }
+    .data-strip { grid-column:1/-1; display:grid; grid-template-columns:repeat(4,1fr); gap:0; border:1px solid var(--line); background:#eee9df; } .data-strip div { padding:12px 14px; border-right:1px solid var(--line); } .data-strip div:last-child { border-right:0; } .data-strip b { display:block; font:600 24px "Barlow Condensed",sans-serif; } .data-strip span { color:var(--muted); font:10px "IBM Plex Mono",monospace; text-transform:uppercase; }
+    @media(max-width:1050px){ .layout{grid-template-columns:1fr 1fr}.layout .panel:last-of-type{grid-column:1/-1}.data-strip{grid-column:1/-1} } @media(max-width:700px){ header,.stage-head{display:block} header p{margin-top:18px}.stamp{display:inline-block;margin-top:15px}.layout{grid-template-columns:1fr}.data-strip{grid-template-columns:1fr 1fr}.data-strip div:nth-child(2){border-right:0}.data-strip div:nth-child(-n+2){border-bottom:1px solid var(--line)} }
+  </style>
+</head>
+<body>
+  <header><div><div class="eyebrow">PERSONAL DOT / INTERVIEW REVIEW V1</div><h1>Text → Memory</h1></div><p>第一阶段只处理文字。先把一段面经拆成可确认的问答单元，再由用户命名并落盘为长期工作记忆，后续复盘直接从记忆库检索。</p></header>
+  <nav><button class="active" data-stage="analyze">01 · Analyze & split</button><button data-stage="memory">02 · Confirm & save</button><button data-stage="search">03 · Search & replay</button></nav>
+  <main>
+    <section id="analyze" class="stage active">
+      <div class="stage-head"><div><div class="eyebrow" style="color:var(--accent)">STAGE 01 · HUMAN IN THE LOOP</div><h2>先拆分，不急着点评</h2><p>模型只负责把长文本拆成问题、回答和追问，并标出不确定边界。用户确认前，任何内容都只是候选结构。</p></div><div class="stamp">DRAFT / NOT IN MEMORY</div></div>
+      <div class="layout">
+        <section class="panel"><h3>input / 面经原文</h3><textarea id="source">面试官：先介绍一下你做过的项目。
+我：我主要做了一个任务编排系统，负责把工具调用和状态流转串起来。
+面试官：如果请求成功但响应超时，你怎么避免重试导致重复写入？
+我：我会做重试。
+面试官：只做重试还不够，幂等键放在哪里？状态查询怎么做？
+我：这里我没有想清楚，应该在服务端用幂等键记录请求状态。</textarea><div class="actions"><button class="primary" id="analyzeBtn">分析并拆分</button><button class="quiet" id="sampleBtn">换一段示例</button></div><p class="helper">输入可以来自复制的面经、会议纪要或录音转写结果。当前阶段不接音频。</p></section>
+        <section class="panel"><h3>candidate units / 候选拆分</h3><div id="units"><div class="turn"><div class="turn-top"><strong>Q-01 · 项目介绍</strong><span>00:00–00:12</span></div><p>先介绍一下你做过的项目。</p><small><span class="tag">question</span> speaker=interviewer · confidence 0.98</small></div><div class="turn"><div class="turn-top"><strong>A-01 · 项目概述</strong><span>00:12–00:28</span></div><p>我主要做了一个任务编排系统，负责把工具调用和状态流转串起来。</p><small><span class="tag">answer</span> linked_to=Q-01 · confidence 0.94</small></div><div class="turn"><div class="turn-top"><strong>Q-02 · 超时重试</strong><span>00:28–00:47</span></div><p>如果请求成功但响应超时，你怎么避免重试导致重复写入？</p><small><span class="tag">question</span> speaker=interviewer · confidence 0.96</small></div><div class="turn"><div class="turn-top"><strong>A-02 · 重试策略</strong><span>00:47–00:51</span></div><p>我会做重试。</p><small><span class="tag warn">thin answer</span> linked_to=Q-02 · confidence 0.88</small></div><div class="turn"><div class="turn-top"><strong>Q-02.1 · 追问</strong><span>00:51–01:02</span></div><p>只做重试还不够，幂等键放在哪里？状态查询怎么做？</p><small><span class="tag">follow-up</span> parent=Q-02 · confidence 0.91</small></div></div></section>
+        <aside class="panel"><h3>quality gates / 确认前检查</h3><label class="check"><input type="checkbox" checked>每个问题都有说话人和边界</label><label class="check"><input type="checkbox" checked>回答已挂接到对应问题</label><label class="check"><input type="checkbox">追问是否应合并为一个问题</label><label class="check"><input type="checkbox">最后一句回答是否完整</label><div class="notice show">有 2 个待确认点。确认后才允许保存为长期工作记忆。</div><div class="actions"><button class="primary" id="toMemory">去确认并命名</button></div></aside>
+        <div class="data-strip"><div><b>05</b><span>candidate units</span></div><div><b>02</b><span>questions</span></div><div><b>02</b><span>answers</span></div><div><b>02</b><span>human checks</span></div></div>
+      </div>
+    </section>
+
+    <section id="memory" class="stage">
+      <div class="stage-head"><div><div class="eyebrow" style="color:var(--accent)">STAGE 02 · CONFIRMATION GATE</div><h2>命名，才会成为记忆</h2><p>用户确认拆分结果并给这次面经命名。保存对象同时保留原文、拆分结构、用户修订和来源，后续可以重新打开复核。</p></div><div class="stamp">READY TO COMMIT</div></div>
+      <div class="layout">
+        <section class="panel"><h3>memory identity / 记忆身份</h3><label class="eyebrow">名称</label><input id="memoryName" value="深信服二面面经" style="margin:7px 0 13px"><label class="eyebrow">标签</label><input value="后端 · 分布式 · 幂等性" style="margin:7px 0 13px"><label class="eyebrow">备注</label><textarea style="min-height:125px">重点复盘超时重试、幂等键和状态查询。第二个问题的初始回答不完整。</textarea><div class="actions"><button class="primary" id="saveBtn">确认并保存</button><button class="quiet" data-stage-target="analyze">返回修改</button></div><div class="notice" id="savedNotice">已保存为长期工作记忆。之后可以按名称、标签、问题内容检索。</div></section>
+        <section class="panel"><h3>confirmed structure / 将要落盘</h3><div class="memory-card"><strong>深信服二面面经</strong><small>source_type=text · 2026-12-05 · 5 units · 2 questions</small></div><div class="turn"><div class="turn-top"><strong>Q-02 · 超时重试</strong><span>confirmed</span></div><p>如果请求成功但响应超时，你怎么避免重试导致重复写入？</p><small>answer:「我会做重试。」 · follow-up: 1</small></div><div class="turn"><div class="turn-top"><strong>Q-02.1 · 幂等键</strong><span>confirmed</span></div><p>幂等键放在哪里？状态查询怎么做？</p><small>answer:「服务端用幂等键记录请求状态。」</small></div></section>
+        <aside class="panel"><h3>persistent record / 长期工作记忆</h3><div class="code" style="background:#1d211e;color:#ded8cb;padding:13px;font:11px/1.65 'IBM Plex Mono',monospace;white-space:pre-wrap">memory_id: mem_014
+name: 深信服二面面经
+scope: user
+status: active
+source: text_import
+units: [Q-01,A-01,Q-02,A-02,Q-02.1]
+reviewable: true
+search_terms: [超时, 重试, 幂等键]</div><p class="helper">落盘后仍保留“原文”和“拆分版本”两个层次，避免长期记忆只剩模型摘要。</p></aside>
+        <div class="data-strip"><div><b>1</b><span>named memory</span></div><div><b>05</b><span>confirmed units</span></div><div><b>2</b><span>search terms</span></div><div><b>active</b><span>retrieval status</span></div></div>
+      </div>
+    </section>
+
+    <section id="search" class="stage">
+      <div class="stage-head"><div><div class="eyebrow" style="color:var(--accent)">STAGE 03 · RETRIEVAL & REVIEW</div><h2>从记忆库重新开始</h2><p>后续 Dot 先检索已经确认的面经，再选择具体问题复盘。检索结果带着原文和拆分结构进入新的复盘任务。</p></div><div class="stamp">SEARCH MEMORY → REVIEW</div></div>
+      <div class="layout">
+        <section class="panel"><h3>search / 检索已确认面经</h3><div class="search"><input id="query" value="幂等键"><button id="searchBtn">检索</button></div><div id="results"><div class="result"><div><strong>深信服二面面经</strong><p>命中「超时、重试、幂等键」 · 2 个问题 · 5 个已确认单元</p></div><button id="openReplay">打开复盘 →</button></div><div class="result"><div><strong>支付系统一面面经</strong><p>命中「重试」 · 4 个问题 · 9 个已确认单元</p></div><button>查看 →</button></div></div></section>
+        <section class="panel"><h3>retrieval contract / 取回给 Dot 的数据</h3><div class="code" style="background:#1d211e;color:#ded8cb;padding:13px;font:11px/1.65 'IBM Plex Mono',monospace;white-space:pre-wrap">search_memory({ query: "幂等键" })
+→ memory_id: mem_014
+→ return: original_text
+→ return: confirmed_units
+→ return: user_notes
+→ next: review(question_id="Q-02")</div><p class="helper">Dot 先看到已确认的事实，再决定是否追问。检索结果本身不等于新的长期记忆。</p></section>
+        <aside class="panel"><h3>review entry / 复盘入口</h3><div class="memory-card"><strong>Q-02 · 超时重试</strong><small>已有回答：我会做重试。<br>历史缺口：没有说明幂等键和状态查询。</small></div><div class="replay" id="replay"><h4>这次你会怎么回答？</h4><textarea placeholder="写下新的回答，Dot 会按原问题和历史缺口比较"></textarea><button class="primary" style="margin-top:9px">提交复练答案</button></div></aside>
+        <div class="data-strip"><div><b>2</b><span>matched memories</span></div><div><b>Q-02</b><span>selected question</span></div><div><b>01</b><span>known gap</span></div><div><b>→</b><span>new review run</span></div></div>
+      </div>
+    </section>
+  </main>
+  <script>
+    const stageButtons = document.querySelectorAll('[data-stage]');
+    function showStage(id) { document.querySelectorAll('.stage').forEach(n => n.classList.toggle('active', n.id === id)); stageButtons.forEach(n => n.classList.toggle('active', n.dataset.stage === id)); }
+    stageButtons.forEach(button => button.addEventListener('click', () => showStage(button.dataset.stage)));
+    document.querySelectorAll('[data-stage-target]').forEach(button => button.addEventListener('click', () => showStage(button.dataset.stageTarget)));
+    document.getElementById('sampleBtn').addEventListener('click', () => { document.getElementById('source').value = '你好，能听到吗？呃我们看一下你自己负责哪一块，就是在那个新 iPa 里面你做了什么事情是你自己做的。\n\n竞心派里面的话，这个项目整体就是项目部只给了我一个模糊需求，我做了需求拆解，一天内出了需求文档，第二天给他们讲了一下，然后根据需求文档做技术文档和开发。\n\n整个都是你一个人弄的是吗？\n对，全部都是。\n\n那这个项目现在上线了吗？大概多少人在用？\n对，在公司内部上线了，大概 20 到 30 个人在使用。\n\n如果请求成功但响应超时，你怎么避免重试导致重复写入？\n我会做重试。\n\n只做重试还不够，幂等键放在哪里？状态查询怎么做？\n这里我没有想清楚，应该在服务端用幂等键记录请求状态。'; });
+    document.getElementById('analyzeBtn').addEventListener('click', () => { document.querySelector('#analyze .notice').textContent = '已完成候选拆分。请检查问题边界、回答挂接和追问关系。'; document.querySelector('#analyze .notice').classList.add('show'); });
+    document.getElementById('toMemory').addEventListener('click', () => showStage('memory'));
+    document.getElementById('saveBtn').addEventListener('click', () => { const name = document.getElementById('memoryName').value.trim() || '未命名面经'; document.getElementById('savedNotice').textContent = `已保存「${name}」为长期工作记忆。之后可以按名称、标签、问题内容检索。`; document.getElementById('savedNotice').classList.add('show'); localStorage.setItem('interview-memory-name', name); });
+    document.getElementById('openReplay').addEventListener('click', () => { document.getElementById('replay').classList.add('show'); });
+    document.getElementById('searchBtn').addEventListener('click', () => { const q = document.getElementById('query').value.trim(); document.querySelector('#results .result p').textContent = q ? `命中「${q}」 · 2 个问题 · 5 个已确认单元` : '请输入关键词后检索'; });
+  </script>
+</body>
+</html>
