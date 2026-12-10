@@ -1,6 +1,6 @@
 import { Type } from "typebox";
 import type { Store } from "../../../infra/db.js";
-import type { GitWorkspace } from "../../../infra/git.js";
+import { repoPath, type GitWorkspace } from "../../../infra/git.js";
 import type { Operation, Task } from "../../../types.js";
 import { digest } from "../../../utils.js";
 import { object, string, tool } from "../../../tools/tool.js";
@@ -27,10 +27,11 @@ export function applyPatch(
       replacement: Type.String({ maxLength: 4000 }),
     }),
     async ({ path, expectedDigest, anchorLine, expectedOld, replacement }, _signal, callID) => {
+      const normalizedPath = repoPath(path);
       const edit = { anchorLine, expectedOld, replacement };
       const operation: Operation = {
         id: runID + "/" + callID,
-        fingerprint: digest({ path, expectedDigest, ...edit }),
+        fingerprint: digest({ path: normalizedPath, expectedDigest, ...edit }),
         resource: task.id,
         state: "running",
       };
@@ -44,14 +45,14 @@ export function applyPatch(
         return current.response;
       }
       if (current) throw new Error("OPERATION_UNKNOWN");
-      if (observedFiles.get(path) !== expectedDigest)
+      if (observedFiles.get(normalizedPath) !== expectedDigest)
         throw new Error("FILE_READ_REQUIRED");
       if (patches >= 3) throw new Error("REPAIR_BUDGET_EXHAUSTED");
       store.put("operation", operation);
       try {
         const applied = await git.patch(
           task,
-          path,
+          normalizedPath,
           expectedDigest,
           edit,
           signal,
@@ -65,7 +66,7 @@ export function applyPatch(
           });
           onApplied(applied);
         });
-        observedFiles.delete(path);
+        observedFiles.delete(normalizedPath);
         return applied;
       } catch (error) {
         const reason = error instanceof Error ? error.message : "";

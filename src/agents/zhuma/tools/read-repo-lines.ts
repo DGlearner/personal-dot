@@ -3,7 +3,7 @@ import type { GitWorkspace } from "../../../infra/git.js";
 import type { Citation, Repository } from "../../../types.js";
 import { id } from "../../../utils.js";
 import { object, string, tool } from "../../../tools/tool.js";
-import { repoSearchScope } from "./list-repo-files.js";
+import { repoFileScope } from "./list-repo-files.js";
 
 export function readRepoLines(
   git: GitWorkspace,
@@ -25,7 +25,7 @@ export function readRepoLines(
       const read = await git.readLines(
         repository,
         sha,
-        repoSearchScope(path, readScope),
+        repoFileScope(path, readScope),
         startLine,
         endLine,
         signal,
@@ -42,8 +42,9 @@ export function citeRead(read: Awaited<ReturnType<GitWorkspace["readLines"]>>, o
       ? "documentation" : "implementation";
   const existing = [...observed.values()].find((cite) =>
     cite.path === location.path && cite.commitSha === location.commitSha &&
-    cite.startLine <= location.startLine && cite.endLine >= location.endLine);
-  if (existing && existing.contentDigest === location.contentDigest) return { ...existing, text };
+    cite.startLine === location.startLine && cite.endLine === location.endLine &&
+    cite.contentDigest === location.contentDigest);
+  if (existing) return { ...existing, text };
   const citation: Citation = { ...location, evidenceID: id(), kind };
   observed.set(citation.evidenceID, citation);
   return { ...citation, text };

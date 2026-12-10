@@ -28,9 +28,18 @@ export function listRepoFiles(git: GitWorkspace, repository: Repository, sha: st
 }
 
 export function repoSearchScope(requested: string | undefined, allowed: string) {
+  const normalizedAllowed = repoReadPath(allowed, true);
   const path = requested === undefined ? "." : repoReadPath(requested, true);
-  if (path === ".") return allowed;
-  if (allowed !== "." && path !== allowed && !path.startsWith(allowed + "/"))
+  if (path === ".") return normalizedAllowed;
+  if (normalizedAllowed !== "." && path !== normalizedAllowed && !path.startsWith(normalizedAllowed + "/"))
+    throw new Error("PATH_FORBIDDEN");
+  return path;
+}
+
+export function repoFileScope(requested: string, allowed: string) {
+  const normalizedAllowed = repoReadPath(allowed, true);
+  const path = repoReadPath(requested, false);
+  if (normalizedAllowed !== "." && path !== normalizedAllowed && !path.startsWith(normalizedAllowed + "/"))
     throw new Error("PATH_FORBIDDEN");
   return path;
 }

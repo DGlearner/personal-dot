@@ -37,16 +37,20 @@ export function recordEvidence(
     async (args) => {
       const { claims, gaps } = args;
       const guideSummary = "guideSummary" in args && typeof args.guideSummary === "string" ? args.guideSummary : undefined;
-      const entries = claims.map((claim) => ({
-        ...claim,
-        title: typeof claim.title === "string" ? claim.title : undefined,
-        id: id(),
-        support: claim.support ?? (claim.evidenceIDs.length ? "supported" : "insufficient") as NonNullable<typeof claim.support>,
-      }));
+      const entries = claims.map((claim) => {
+        const evidenceIDs = [...new Set(claim.evidenceIDs)];
+        return {
+          ...claim,
+          evidenceIDs,
+          title: typeof claim.title === "string" ? claim.title : undefined,
+          id: id(),
+          support: claim.support ?? (evidenceIDs.length ? "supported" : "insufficient") as NonNullable<typeof claim.support>,
+        };
+      });
       if (entries.some((claim) => claim.support !== "insufficient" && !claim.evidenceIDs.length))
         throw new Error("EVIDENCE_REQUIRED");
       const ids = [
-        ...new Set(claims.flatMap((claim) => claim.evidenceIDs)),
+        ...new Set(entries.flatMap((claim) => claim.evidenceIDs)),
       ];
       if (ids.some((key) => !observed.has(key)))
         throw new Error("EVIDENCE_UNKNOWN");
@@ -63,13 +67,11 @@ export function recordEvidence(
       save({
         guideSummary,
         claims: entries,
-        conclusion: [guideSummary, ...claims
+        conclusion: [guideSummary, ...entries
           .map(
             (claim) =>
               claim.conclusion +
-              " [" +
-              claim.evidenceIDs.join(", ") +
-              "]",
+              (claim.evidenceIDs.length ? " [" + claim.evidenceIDs.join(", ") + "]" : ""),
           )].filter(Boolean).join("\n"),
         citations: ids.map((key) => observed.get(key)!),
         gaps,

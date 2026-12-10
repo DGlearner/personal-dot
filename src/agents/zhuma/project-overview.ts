@@ -4,13 +4,16 @@ import { digest, id } from "../../utils.js";
 
 export function asksForProjectOverview(question: string, project: string) {
   let text = question.trim().replace(/[\s，。！？?!]/g, "");
+  const compactProject = project.replace(/\s+/g, "");
   text = text.replace(/^(?:请(?:你)?|能不能|可以|帮我|简单|大致|总体上)+/, "");
-  if (text.toLowerCase().startsWith(project.toLowerCase())) {
-    const question = text.slice(project.length).replace(/^(?:这个|本|该)?(?:项目|仓库)/, "");
-    text = "项目" + question;
+  if (compactProject && text.toLowerCase().startsWith(compactProject.toLowerCase())) {
+    const rest = text.slice(compactProject.length).replace(/^(?:这个|本|该)?(?:项目|仓库)/, "");
+    text = "项目" + rest;
   }
   return /^(?:(?:介绍(?:一下)?|概述|总结(?:一下)?|讲讲|说说)(?:一下)?(?:这个|本|该)?项目(?:的(?:主要功能|核心功能|功能|用途))?|(?:这个|该|本)?项目(?:主要|大概|是)?(?:做什么(?:的)?|干(?:嘛|啥|什么)(?:的)?|用来做什么|解决(?:了)?什么问题|实现(?:了)?(?:一个|哪些|什么|哪些主要|什么主要)(?:什么)?功能|有(?:哪些|什么)功能))(?:呢|吗)?$/.test(text);
 }
+
+const repoAlias = (name: string) => (name.split("/").at(-1) ?? name).split(/[-_]/, 1)[0]!;
 
 export function namedProjectOverviews(question: string, repositories: Repository[]) {
   const exact = repositories.filter(({ name }) => {
@@ -19,7 +22,7 @@ export function namedProjectOverviews(question: string, repositories: Repository
   });
   if (exact.length) return exact;
   return repositories.filter(({ name }) => {
-    const alias = name.split(/[-_]/, 1)[0]!;
+    const alias = repoAlias(name);
     if (alias.length < 3 || alias === name || !question.toLowerCase().includes(alias.toLowerCase()))
       return false;
     return asksForProjectOverview(question, alias);
@@ -28,18 +31,23 @@ export function namedProjectOverviews(question: string, repositories: Repository
 
 export function namedRepositories(question: string, repositories: Repository[]) {
   const questionText = question.normalize("NFKC").toLowerCase();
-  const locations = repositories.filter(({ path, sourceURL }) =>
-    [path, sourceURL].some((location) => location && questionText.replaceAll("\\", "/")
-      .includes(location.normalize("NFKC").toLowerCase().replaceAll("\\", "/"))));
-  if (locations.length) return locations;
   const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const normalizedPathText = questionText.replaceAll("\\", "/");
+  const locations = repositories.filter(({ path, sourceURL }) =>
+    [path, sourceURL].some((location) => {
+      if (!location) return false;
+      const target = location.normalize("NFKC").toLowerCase().replaceAll("\\", "/");
+      return new RegExp("(?:^|[\\s\"'‘“「(（])" + escape(target) + "(?=$|[\\s/\\\\,，。！？!?\"'’”」)）])", "iu")
+        .test(normalizedPathText);
+    }));
+  if (locations.length) return locations;
   const matches = (name: string) => new RegExp(
     "(?:^|[^a-z0-9_.-])" + escape(name) + "(?=$|[^a-z0-9_.-])", "iu",
   ).test(questionText);
   const exact = repositories.filter(({ name }) => name.trim() && matches(name.normalize("NFKC").toLowerCase()));
   if (exact.length) return exact;
   return repositories.filter(({ name }) => {
-    const alias = name.normalize("NFKC").toLowerCase().split(/[-_]/, 1)[0]!;
+    const alias = repoAlias(name.normalize("NFKC").toLowerCase());
     if (alias.length < 3 || alias === name.toLowerCase()) return false;
     const beforeProjectContext = new RegExp(
       "(?:^|[^a-z0-9_.-])" + escape(alias) + "\\s*(?:的|这个|该|项目|仓库|里|中|用|是|有)", "iu",
@@ -98,8 +106,7 @@ function overviewPoints(source: string) {
       continue;
     }
     if (insideCode) continue;
-    if (/^(?:#{1,6}\s+)?(?:安装|快速开始|使用方法|一键演示|installation|quick start|getting started|usage)\b/i.test(line) ||
-        /^#{1,6}\s+(?:安装|快速开始|一键演示|使用方法)/.test(line)) break;
+    if (/^(?:#{1,6}\s+)?(?:安装|快速开始|使用方法|一键演示)(?:$|[：:\s（(])|^(?:#{1,6}\s+)?(?:installation|quick start|getting started|usage)\b/i.test(line)) break;
     if (!line || /^(?:#|<|!\[|\[!|\|)|^[-=*]+$/.test(line)) continue;
     const text = line.replace(/^>\s*/, "").replace(/^[-*+]\s+/, "").trim();
     if (/^(?:https?:\/\/|设计文档[：:]|document(?:ation)?[：:])/i.test(text) || text.length < 12) continue;

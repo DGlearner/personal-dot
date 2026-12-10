@@ -2,9 +2,9 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, TranscriptContext } from "@earendil-works/pi-ai";
 import type { Store } from "../infra/db.js";
 import type { GitWorkspace } from "../infra/git.js";
-import type { TestRunner } from "../infra/sandbox.js";
 import type { Receipt, Run, RunUsage, Task, TaskStatus } from "../types.js";
 import type { PiModel } from "../infra/model.js";
+import type { BudgetProfileName } from "./budget.js";
 
 export type WorkflowToolTracing = { tool: (tool: AgentTool<any>) => AgentTool<any> };
 
@@ -29,11 +29,8 @@ export type RunContext = {
   step?: <T>(name: string, work: () => Promise<T>) => Promise<T>;
   store: Store;
   git: GitWorkspace;
-  sandbox: TestRunner;
   signal: AbortSignal;
-  requestInput: (question: string) => void;
   event: (type: string, data: unknown) => void;
-  transition: (status: TaskStatus) => void;
 };
 
 export type RunOutcome = {
@@ -68,7 +65,6 @@ export type PreparedDot = {
   policy?: DotExecutionPolicy;
   shouldEnd: () => boolean;
   receipt: (answerText: string) => Receipt;
-  partialReceipt?: (answerText: string) => Receipt;
   complete: (receipt: Receipt) => RunOutcome | Promise<RunOutcome>;
 };
 
@@ -104,13 +100,13 @@ export type DotExecutionPolicy = {
 };
 
 export type DotDefinition = {
+  budgetProfile?: BudgetProfileName;
   systemPrompt: string;
   capabilities?: {
     description: string;
     skills?: { id: string; name: string }[];
     builtIn?: string[];
   };
-  assertStartable?: (task: Task) => void;
   immediateReply?: (task: Task, answer?: string) => string | undefined;
   prepare: (context: RunContext) => PreparedDot | RunOutcome | Promise<PreparedDot | RunOutcome>;
   enrichCompletedReceipt?: (store: Store, task: Task, receipt: Receipt) => Receipt;

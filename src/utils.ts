@@ -9,15 +9,12 @@ export function now(): string {
 }
 
 export function digest(value: unknown): string {
+  const serialized = typeof value === "string" ? value : JSON.stringify(value) ?? "undefined";
   return createHash("sha256")
-    .update(typeof value === "string" ? value : JSON.stringify(value))
+    .update(serialized)
     .digest("hex");
 }
 
 export function json(value: unknown): string {
   return JSON.stringify(value);
-}
-
-export function parseJSON<T>(value: string): T {
-  return JSON.parse(value) as T;
 }

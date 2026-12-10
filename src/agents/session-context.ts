@@ -49,7 +49,17 @@ export function restoreConversation(
           },
         };
     remaining -= estimateMessageTokens(message);
-    if (remaining < 0) break;
+    if (remaining < 0) {
+      if (!history.length && limit > 0) {
+        const charBudget = Math.max(80, Math.floor(limit * 2));
+        const excerpt = text.length > charBudget ? text.slice(0, charBudget) + "\n[历史消息已截断]" : text;
+        const truncated: Message = role === "user"
+          ? { role, timestamp, content: excerpt }
+          : { ...message, content: [{ type: "text", text: excerpt }] };
+        if (estimateMessageTokens(truncated) <= limit) history.push(truncated);
+      }
+      break;
+    }
     history.push(message);
   }
   // Start the restored prefix at a user message after dropping older turns.
@@ -75,13 +85,13 @@ export function compactContext(messages: AgentMessage[], limit: number, preserve
   for (const indices of groups) {
     for (const excerpt of [2400, 600, 0]) {
       for (const index of indices) {
-        const message = messages[index]!;
+        const message = retained[index]!;
         if (message.role !== "toolResult") continue;
         const content = message.content.map((part) => {
           if (part.type !== "text" || part.text.length <= excerpt) return part;
           const half = Math.floor(excerpt / 2);
-          const kept = preserved.includes(index) ? shortenEvidence(part.text, half) : undefined;
-          const text = kept ?? (half
+          const kept = excerpt > 0 && preserved.includes(index) ? shortenEvidence(part.text, excerpt) : undefined;
+          const text = kept && kept.length < part.text.length ? kept : (half
             ? part.text.slice(0, half) + "\n[中间工具输出已压缩]\n" + part.text.slice(-half)
             : "[工具输出已压缩，需要时重新查证]");
           return { ...part, text };
@@ -90,6 +100,19 @@ export function compactContext(messages: AgentMessage[], limit: number, preserve
         after = estimateContext(retained);
         if (after <= limit) return { messages: retained, before, after };
       }
+    }
+  }
+  // Fallback: drop oldest historical messages before the latest user message if context still exceeds limit.
+  const lastUserIndex = retained.findLastIndex((message) => message.role === "user");
+  if (lastUserIndex > 0) {
+    const trimmed: AgentMessage[] = [];
+    for (let i = 0; i < retained.length; i++) {
+      if (i < lastUserIndex && retained[i]!.role !== "system") continue;
+      trimmed.push(retained[i]!);
+    }
+    const trimmedTokens = estimateContext(trimmed);
+    if (trimmedTokens < after) {
+      return { messages: trimmed, before, after: trimmedTokens };
     }
   }
   return { messages: retained, before, after };

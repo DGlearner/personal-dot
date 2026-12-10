@@ -51,12 +51,10 @@ export type Task = {
   readScope?: string;
   worktreePath: string | null;
   workspaceMode?: "current" | "worktree";
-  targetPath?: string;
   baselineDirtyPaths?: string[];
   editedPaths?: string[];
   acceptance?: string;
   verification?: VerificationProfile;
-  constraints?: string[];
   prompt: string;
   title?: string;
   status: TaskStatus;
@@ -92,6 +90,8 @@ export type Citation = {
   contentDigest: string;
   kind?: "implementation" | "test" | "documentation";
 };
+export type ReviewMemoryReference = { id: string; title: string; access: "search" | "read" };
+
 export type Receipt = {
   runID: string;
   conclusion: string;
@@ -106,12 +106,13 @@ export type Receipt = {
   test?: import("./infra/sandbox.js").SandboxResult;
   review?: InterviewReview;
   savedReviewID?: string;
+  reviewMemoryReferences?: ReviewMemoryReference[];
   reviewAppendFrom?: string;
   reviewStartNew?: true;
   resume?: ResumeDraft;
   resumeQuestionnaire?: true | ResumeQuestionnaireSeed;
 };
-export type ResumeExperienceType = "personal" | "internship";
+type ResumeExperienceType = "personal" | "internship";
 export type ResumeQuestionnaireSeed = Partial<NonNullable<Task["resumeInput"]>>;
 
 export type ResumeDraft = {
@@ -152,6 +153,15 @@ export type ResumeMemory = {
     highlights?: { index: number; status: "original" | "needs_review"; evidenceIDs: string[] }[];
   };
 };
+export type ResumePdfMemory = {
+  id: string;
+  title: string;
+  fileName: string;
+  content: string;
+  savedAt: string;
+  updatedAt?: string;
+};
+
 export type InterviewSegment = {
   kind: "question" | "answer" | "follow_up" | "feedback" | "other";
   quote: string;
@@ -161,7 +171,7 @@ export type InterviewSegment = {
   start?: number;
   end?: number;
 };
-export type InterviewAnswerAssessment = {
+type InterviewAnswerAssessment = {
   direction: string;
   correctness: "correct" | "partial" | "incorrect" | "uncertain";
   reason: string;
@@ -239,6 +249,7 @@ export type ReviewMemory = ReviewCandidate & {
   savedAt: string;
   interviewDate?: string;
   notes?: string;
+  searchTerms?: string[];
 };
 export type RunUsage = {
   source: "provider" | "fixture";
@@ -275,6 +286,7 @@ export type Memory = {
 };
 export type Operation = {
   id: string;
+  doneAt?: string;
   fingerprint: string;
   state: "running" | "done" | "unknown" | "resolved" | "retryable";
   recovery?: "retryable" | "external";

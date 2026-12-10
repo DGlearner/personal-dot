@@ -4,39 +4,38 @@ import type { GitWorkspace } from "../infra/git.js";
 import type { Span } from "@opentelemetry/api";
 import type { RunTracing } from "../infra/langfuse.js";
 import type { GroupTurn } from "../infra/group-turn.js";
-import { availableModels, directConversationOptions, fixtureModel, recordModelUsage, type PiModel } from "../infra/model.js";
+import { availableModels, directConversationOptions, fixtureModel, type PiModel } from "../infra/model.js";
 import type { TestRunner } from "../infra/sandbox.js";
 import type { ChatGroup, CustomDot, DotSettings, Operation, Receipt, Repository, Run, RunUsage, Task, TaskStatus } from "../types.js";
 import { digest, id, now } from "../utils.js";
 import { askUser } from "../tools/ask-user.js";
 import { searchMemory } from "../tools/search-memory.js";
+import { BudgetLedger, defaultGroupTurnTokenPool, resolveBudgetProfile, TurnBudgetPool } from "./budget.js";
 import { awaitingInput, type DotDefinition, type PreparedDot } from "./definition.js";
 import { dots } from "./index.js";
-import { askDot, type Collaboration } from "./collaboration.js";
-import { groupSocialReply, isGroupSelfIntroduction, requestsVerifiedResume } from "./group-routing.js";
+import type { Collaboration } from "./collaboration.js";
+import { createGroupRun, type GroupRunOptions } from "./group-run.js";
+import { saveRunOutcome } from "./run-outcome.js";
 import { compactContext, contextBudget, contextDestination, estimateContext, restoreConversation, type SessionContext } from "./session-context.js";
 
-const runBudget = { requests: 8, tools: 16, tokens: 24_000, timeMs: 90_000 };
-type GroupRunOptions = { members: string[]; repository?: Repository; autoClaim?: boolean; turn?: GroupTurn };
-function summarizeTitle(prompt: string) {
-  const lines = prompt.trim().split(/\r?\n/).filter((line) => line.trim());
-  const first = lines[0]?.trim().replace(/^#{1,6}\s+/, "") ?? "";
-  const opening = /^(?:你好|您好|嗨|hello\b|hi\b)[，,！!。\s]*/i;
-  const topic = first.replace(opening, "").replace(/^(?:请(?:问|你)?\s*|(?=(?:帮|给)我))(?:(?:帮|给)我\s*)?/, "");
-  const sentence = topic.split(/[。！？!?；;]/, 1)[0]?.trim();
-  const title = sentence || lines[1]?.trim() || (opening.test(first) ? "问候与交流" : first);
-  const characters = Array.from(title);
-  return characters.length > 28 ? characters.slice(0, 28).join("") + "…" : title;
-}
+export type StartRunOptions = {
+  answer?: string;
+  operation?: Operation;
+  revalidate?: boolean;
+  sourceOnly?: string;
+  reviewDraftRunID?: string;
+  collaboration?: Collaboration;
+  upstream?: AbortSignal;
+  mentions?: GroupRunOptions;
+};
 
 export class DotRuntime {
   private active = new Map<string, { stop: () => void; done: Promise<void> }>();
-  private currentDirectories = new Set<string>();
 
   constructor(
     private store: Store,
     private git: GitWorkspace,
-    private sandbox: TestRunner,
+    private _sandbox?: TestRunner,
     private provider?: PiModel,
     private dotModels: ReadonlyMap<string, PiModel> = new Map(),
     private tracing?: RunTracing,
@@ -54,8 +53,9 @@ export class DotRuntime {
     return this.active.has(taskID);
   }
 
-  sessionContext(taskID: string) {
-    const destination = contextDestination(this.modelFor(this.store.task(taskID)));
+  sessionContext(taskID: string, overrideModel?: PiModel | null) {
+    const targetModel = overrideModel === undefined ? this.modelFor(this.store.task(taskID)) : (overrideModel ?? undefined);
+    const destination = contextDestination(targetModel);
     const saved = this.store.get<SessionContext>("session_context", taskID);
     return {
       destination,
@@ -83,8 +83,8 @@ export class DotRuntime {
     );
   }
 
-  start(task: Task, answer?: string, operation?: Operation, revalidate = false, sourceOnly?: string, reviewDraftRunID?: string,
-    collaboration?: Collaboration, upstream?: AbortSignal, mentions?: GroupRunOptions): Run {
+  start(task: Task, options: StartRunOptions = {}): Run {
+    const { answer, operation, revalidate = false, sourceOnly, reviewDraftRunID, collaboration, upstream, mentions } = options;
     if (task.mode === "edit" || revalidate) throw new Error("FORBIDDEN");
     if (task.collaboration && !collaboration) throw new Error("FORBIDDEN");
     const startable = ["created", "awaiting_user", "failed", "cancelled"].includes(task.status) ||
@@ -95,16 +95,10 @@ export class DotRuntime {
     )
       throw new Error("TASK_NOT_STARTABLE");
     const dot = dots[task.dotID];
-    dot.assertStartable?.(task);
-    const unresolved = this.store
-      .list<Operation>("operation")
-      .some((item) => item.state === "unknown" && item.resource === task.id);
-    if (unresolved) throw new Error("OPERATION_UNKNOWN");
-    const target = task.workspaceMode === "current" ? task.targetPath : undefined;
-    const directory = target && (process.platform === "win32" ? target.toLowerCase() : target);
-    if (directory && this.currentDirectories.has(directory)) throw new Error("WORKSPACE_BUSY");
+    if (this.store.hasUnknownOperation(task.id)) throw new Error("OPERATION_UNKNOWN");
     const liveModel = this.modelFor(task);
     const provider = liveModel ?? fixtureModel(task.mode === "review" && answer ? { ...task, prompt: answer } : task);
+    const profile = resolveBudgetProfile(dot.budgetProfile, task, sourceOnly);
     const run: Run = {
       id: id(),
       taskID: task.id,
@@ -115,7 +109,7 @@ export class DotRuntime {
         api: provider.model.api,
         thinkingLevel: provider.thinkingLevel ?? "off",
         endpoint: provider.model.baseUrl,
-        budget: this.budgetFor(task, sourceOnly),
+        budget: profile.base,
         dot: task.dotID,
         version: 1,
       }),
@@ -151,26 +145,21 @@ export class DotRuntime {
     });
     const controller = new AbortController();
     const stop = () => controller.abort(new Error("RUN_CANCELLED"));
-    upstream?.addEventListener("abort", stop, { once: true });
+    if (upstream?.aborted) stop();
+    else upstream?.addEventListener("abort", stop, { once: true });
     const execute = (span?: Span) => this.execute(task, run, dot, provider, !!liveModel, controller,
-      answer, revalidate, sourceOnly, reviewDraftRunID, collaboration, span, mentions);
+      answer, sourceOnly, reviewDraftRunID, collaboration, span, mentions);
+    let entry: { stop: () => void; done: Promise<void> };
     const done = Promise.resolve()
       .then(() => this.tracing ? this.tracing.run(task, run, provider, !!liveModel, execute, mentions?.turn) : execute())
       .finally(() => {
         upstream?.removeEventListener("abort", stop);
-        this.active.delete(task.id);
-        if (directory) this.currentDirectories.delete(directory);
+        if (this.active.get(task.id) === entry) this.active.delete(task.id);
       });
-    if (directory) this.currentDirectories.add(directory);
-    this.active.set(task.id, { stop, done });
+    entry = { stop, done };
+    this.active.set(task.id, entry);
     void done.catch(() => {});
     return run;
-  }
-
-  private budgetFor(task: Task, sourceOnly?: string) {
-    return task.groupID && task.mode !== "inspect" && !task.collaboration && !sourceOnly
-      ? { ...runBudget, tokens: 40_000, timeMs: 120_000 }
-      : runBudget;
   }
 
   private async execute(
@@ -181,7 +170,6 @@ export class DotRuntime {
     live: boolean,
     controller: AbortController,
     answer?: string,
-    revalidate = false,
     sourceOnly?: string,
     reviewDraftRunID?: string,
     collaboration?: Collaboration,
@@ -189,8 +177,7 @@ export class DotRuntime {
     mentions?: GroupRunOptions,
   ) {
     const signal = controller.signal;
-    let budget = this.budgetFor(task, sourceOnly);
-    let budgetRaised = false;
+    const profile = resolveBudgetProfile(dot.budgetProfile, task, sourceOnly);
     let answerText = "";
     let pending: string | undefined;
     let failure: string | undefined;
@@ -204,11 +191,16 @@ export class DotRuntime {
       cacheWrite: 0,
       totalTokens: 0,
     };
-    let toolCalls = 0;
+    const scope: Collaboration = collaboration ?? {
+      rootTaskID: task.id,
+      rootRunID: run.id,
+      remaining: 6,
+      budgetPool: task.groupID ? new TurnBudgetPool(Math.max(profile.base.tokens, defaultGroupTurnTokenPool)) : undefined,
+    };
+    const ledger = new BudgetLedger(profile, usage, scope.budgetPool);
     let failureDetail: "phase_budget" | undefined;
     let reservedTool: string | undefined;
     let modelRequest: { request?: number; phase?: string; estimated_input?: number } = {};
-    const repeated = new Map<string, number>();
     const event = (type: string, data: unknown) => {
       this.store.event(task.id, run.id, type, data);
       if (!span) return;
@@ -226,9 +218,12 @@ export class DotRuntime {
     const step = <T>(name: string, work: () => Promise<T>) =>
       this.tracing ? this.tracing.step(name, work) : work();
     const tracing = this.tracing;
-    const sandbox = tracing?.sandbox(this.sandbox) ?? this.sandbox;
+    const lockedProvider = live ? provider : null;
     if (tracing) provider = tracing.model(provider, signal, () => modelRequest);
+    let currentStatus: TaskStatus = "planning";
     const transition = (status: TaskStatus) => {
+      if (status === currentStatus) return;
+      currentStatus = status;
       this.store.transaction(() => {
         this.store.saveTask({ ...this.store.task(task.id), status });
         this.store.put("run", { ...run, status });
@@ -236,164 +231,63 @@ export class DotRuntime {
       });
       span?.addEvent("state_changed", { status });
     };
-    let parallelReplies: Promise<unknown> | undefined;
-    let verifiedSource: Task | undefined;
-    let verifiedHandoff: Task["evidenceHandoff"];
-    const saveOutcome = (status: TaskStatus, receipt: Receipt, reason?: string, commit?: () => void) => {
-      if (verifiedSource?.receipt?.citations.length && !receipt.evidenceSource) {
-        receipt = { ...receipt, citations: verifiedSource.receipt.citations.slice(0, 6),
-          evidenceSource: { taskID: verifiedSource.id, runID: verifiedSource.receipt.runID },
-          gaps: [...new Set([...receipt.gaps, ...verifiedSource.receipt.gaps])] };
+    const searchedReviewMemories = new Map<string, NonNullable<Receipt["reviewMemoryReferences"]>[number]>();
+    const saveOutcome = (status: TaskStatus, receipt: Receipt, reason?: string, commit?: () => void, emitAssistant?: boolean) =>
+      saveRunOutcome({
+        store: this.store, dot, task, run, status, receipt, reason, commit, emitAssistant, usage,
+        budget: ledger.limits, toolCalls: ledger.toolCalls, searchedReviewMemories,
+        verifiedSource: groupRun.verifiedSource, verifiedHandoff: groupRun.verifiedHandoff,
+        preparedSource: prepared?.repositorySource, turnID: mentions?.turn?.id, event, tracing, span,
+      });
+    let parallelAwaited = false;
+    const finish = async (status: TaskStatus, receipt: Receipt, reason?: string, commit?: () => void, emitAssistant?: boolean) => {
+      if (groupRun.parallelReplies && !parallelAwaited) {
+        parallelAwaited = true;
+        await groupRun.parallelReplies;
+        if (signal.reason?.message === "RUN_CANCELLED" && status !== "cancelled")
+          return saveOutcome("cancelled", receipt, "RUN_CANCELLED");
       }
-      this.store.transaction(() => {
-        commit?.();
-        if (status === "completed" && dot.enrichCompletedReceipt)
-          receipt = dot.enrichCompletedReceipt(this.store, task, receipt);
-        const savedTask = this.store.task(task.id);
-        const title = savedTask.title ?? summarizeTitle(savedTask.prompt);
-        const repositorySource = receipt.repositorySource ?? prepared?.repositorySource ?? run.repositorySource;
-        this.store.saveTask({ ...savedTask, title, status, receipt,
-          evidenceHandoff: verifiedHandoff ?? savedTask.evidenceHandoff });
-        this.store.put("run", { ...run, status, reason, usage, repositorySource });
-        event("run_stopped", { status, reason, receipt, usage, turnID: mentions?.turn?.id,
-          budget: { tokens: budget.tokens, requests: budget.requests, tools: budget.tools }, toolCalls });
-      });
-      this.tracing?.finish(span, status, reason, {
-        model_requests: usage.requests,
-        tool_calls: toolCalls,
-        total_tokens: usage.requests === 0 || usage.reportedRequests > 0 ? usage.totalTokens : undefined,
-        reported_model_requests: usage.reportedRequests,
-        citation_count: receipt.citations.length,
-        gap_count: receipt.gaps.length,
-      });
+      return saveOutcome(status, receipt, reason, commit, emitAssistant);
     };
-    const finish = (status: TaskStatus, receipt: Receipt, reason?: string, commit?: () => void) =>
-      parallelReplies
-        ? parallelReplies.then(() => signal.reason?.message === "RUN_CANCELLED" && status !== "cancelled"
-          ? saveOutcome("cancelled", receipt, "RUN_CANCELLED")
-          : saveOutcome(status, receipt, reason, commit))
-        : saveOutcome(status, receipt, reason, commit);
 
     let prepared: PreparedDot | undefined;
     let cleanup: (() => void) | undefined;
-    const scope = collaboration ?? { rootTaskID: task.id, rootRunID: run.id, remaining: 6 };
-    const memberID = task.customDotID ?? task.dotID;
-    const selfIntroduction = !!task.groupID && isGroupSelfIntroduction(answer ?? task.prompt);
-    const socialReply = task.groupID ? groupSocialReply(answer ?? task.prompt) : undefined;
-    const groupMembers = task.groupID ? this.store.get<ChatGroup>("chat_group", task.groupID) : undefined;
-    const independentReply = selfIntroduction || (mentions?.members.length ?? 0) > 1 || task.collaboration?.from === "user";
-    const verifyBeforeResume = !independentReply && !task.collaboration && !task.resumeInput && !task.evidenceHandoff && task.dotID === "resume" &&
-      groupMembers?.memberIDs.includes("zhuma") && (requestsVerifiedResume(answer ?? task.prompt) ||
-        (task.status === "awaiting_user" && requestsVerifiedResume(task.prompt)));
     const runPeer = async (peer: Task) => {
       signal.throwIfAborted();
-      this.store.saveTask(peer);
-      this.start(peer, undefined, undefined, false, undefined, undefined, scope, signal);
-      await this.active.get(peer.id)!.done;
-      return this.store.task(peer.id);
+      let started: Run;
+      try {
+        this.store.saveTask(peer);
+        started = this.start(peer, { collaboration: scope, upstream: signal });
+      } catch (error) {
+        this.store.db.prepare("DELETE FROM records WHERE kind = 'task' AND id = ?").run(peer.id);
+        throw error;
+      }
+      const handle = this.active.get(peer.id);
+      if (handle) await handle.done;
+      return this.store.task(peer.id) ?? ({ ...peer, runID: started.id } as Task);
     };
-    const consultGroup = (group: ChatGroup) => askDot(task, group, scope, this.store, this.git, runPeer, signal, (result) => {
-      if (task.dotID === "resume" && result.status !== "failed" && result.status !== "cancelled" && result.receipt?.citations.length)
-        verifiedSource = result;
-    });
+    const groupRun = createGroupRun({ task, answer, mentions, scope, store: this.store, git: this.git,
+      controller, runPeer, event, transition });
+    const { memberID, selfIntroduction, independentReply, mentionedReplies, consultGroup } = groupRun;
+    const runTimer = setTimeout(() => controller.abort(new Error("RUN_TIMEOUT")), ledger.limits.timeMs);
     try {
-      const addressedPeers = mentions?.members.filter((member) => member !== memberID) ?? [];
-      const mentionedReplies: { dot: string; status: TaskStatus; answer: string }[] = [];
-      if (addressedPeers.length) {
-        transition("executing");
-        const replyFrom = async (member: string) => {
-          const requestID = id();
-          const dotID = member === "zhuma" || member === "resume" || member === "review" ? member : "chat";
-          let status: TaskStatus = "failed";
-          let response = "这位 Dot 本轮没有完成回复。";
-          try {
-            const repository = dotID === "zhuma" && !selfIntroduction ? mentions?.repository : undefined;
-            const sha = repository ? await this.git.resolveCommit(repository, repository.defaultRef) : null;
-            const peer = await runPeer({
-              id: id(), dotID, mode: dotID === "zhuma" ? "inspect" : dotID,
-              customDotID: dotID === "chat" ? member : undefined, groupID: task.groupID,
-              collaboration: { rootTaskID: task.id, requestID, from: "user" },
-              prompt: answer ?? task.prompt, repositoryID: repository?.id ?? null, baseCommitSha: sha,
-              allowedPaths: [], worktreePath: null, status: "created", writeAuthorized: false, createdAt: now(),
-            });
-            status = peer.status;
-            response = (status === "awaiting_user" ? peer.receipt?.gaps.at(-1) : undefined) || peer.receipt?.conclusion || response;
-          } catch {
-            if (signal.aborted) return;
-          }
-          event("dot_answer", { requestID, from: member, to: "user", status, answer: response.slice(0, 5000) });
-          mentionedReplies.push({ dot: member, status, answer: response.slice(0, 600) });
-        };
-        if (mentions?.autoClaim) parallelReplies = Promise.allSettled(addressedPeers.map(replyFrom));
-        else for (const member of addressedPeers) {
-          signal.throwIfAborted();
-          await replyFrom(member);
-        }
-      }
-      if (task.mode === "edit") {
-        signal.throwIfAborted();
-        const repository = this.store.require<Repository>("repository", task.repositoryID!);
-        if (!task.worktreePath) {
-          if (task.workspaceMode === "current") {
-            if (await this.git.root(task.targetPath!) !== task.targetPath)
-              throw new Error("WORKSPACE_CHANGED");
-            task.worktreePath = task.targetPath!;
-            await this.git.assertHead(task);
-            task.baselineDirtyPaths = await this.git.currentChanges(task.worktreePath, task.baseCommitSha!);
-            task.editedPaths = [];
-          } else {
-            task.worktreePath = await this.git.createWorktree(repository, task.baseCommitSha!, task.id);
-          }
-          this.store.saveTask({ ...this.store.task(task.id), worktreePath: task.worktreePath,
-            baselineDirtyPaths: task.baselineDirtyPaths, editedPaths: task.editedPaths });
-        }
-        await this.git.assertHead(task);
-      }
+      await groupRun.dispatchReplies();
       const question = answer ?? task.prompt;
-      const reply = socialReply ?? dot.immediateReply?.(task, answer);
+      const reply = groupRun.socialReply ?? dot.immediateReply?.(task, answer);
       if (reply) {
         event("assistant", { text: reply });
-        return finish("completed", {
+        return await finish("completed", {
           runID: run.id,
           conclusion: reply,
           citations: [],
           gaps: [],
         });
       }
-      if (verifyBeforeResume && groupMembers) {
-        const input = `${question}\n${task.prompt}`.normalize("NFKC").toLowerCase();
-        const repositories = this.store.list<Repository>("repository");
-        const matching = (includeName: boolean) => repositories.filter((repository) =>
-          [repository.id, repository.path, repository.sourceURL, includeName ? repository.name : undefined]
-            .some((value) => value && input.includes(value.normalize("NFKC").toLowerCase())));
-        const explicit = task.repositoryID ? repositories.filter(({ id }) => id === task.repositoryID) : matching(false);
-        const candidates = explicit.length ? explicit : matching(true);
-        const project = candidates.length === 1 ? candidates[0] : undefined;
-        if (!project) {
-          const gap = candidates.length ? "找到多个同名项目，请提供已登记仓库的路径或 ID。" : "请提供要查证的已登记项目名称、仓库路径或 ID。";
-          return finish("awaiting_user", { runID: run.id, conclusion: gap, citations: [], gaps: [gap] }, "USER_REQUIRED");
-        }
-        transition("executing");
-        const timer = setTimeout(() => controller.abort(new Error("RUN_TIMEOUT")), budget.timeMs);
-        try {
-          await consultGroup(groupMembers).execute(id(), {
-            to: "zhuma", project: project.id,
-            question: `请查证以下简历需求涉及的项目行为。给出可定位的实现或测试、查证范围和缺口。\n${task.prompt}${answer && answer !== task.prompt ? `\n用户补充：${answer}` : ""}`.slice(0, 3000),
-          }, signal);
-        } finally { clearTimeout(timer); }
-        signal.throwIfAborted();
-        const sourceReceipt = verifiedSource?.receipt;
-        const commitSha = verifiedSource?.baseCommitSha;
-        if (!verifiedSource || !sourceReceipt || !commitSha) {
-          const gap = "本轮没有取得可引用的源码证据。可以补充文件位置或重试查证。";
-          return finish("awaiting_user", { runID: run.id, conclusion: gap, citations: [], gaps: [gap] }, "USER_REQUIRED");
-        }
-        verifiedHandoff = {
-          sourceTaskID: verifiedSource.id, sourceRunID: sourceReceipt.runID,
-          repository: { id: project.id, name: project.name, commitSha, readScope: verifiedSource.readScope ?? "." },
-          claims: sourceReceipt.claims ?? [], citations: sourceReceipt.citations, gaps: sourceReceipt.gaps,
-        };
-      }
+      const verificationGap = await groupRun.verifyResume(question);
+      if (verificationGap) return await finish("awaiting_user", {
+        runID: run.id, conclusion: verificationGap, citations: [], gaps: [verificationGap],
+      }, "USER_REQUIRED");
+      const { verifiedHandoff } = groupRun;
       const execution = await (selfIntroduction ? dots.chat : dot).prepare({
         task: verifiedHandoff ? { ...task, evidenceHandoff: verifiedHandoff } : task,
         run,
@@ -411,33 +305,24 @@ export class DotRuntime {
           }
           : undefined,
         raiseBudget: (limits, reason) => {
-          if (budgetRaised || task.groupID || task.collaboration || collaboration ||
-              signal.aborted || limits.tokens > 48_000 || limits.requests > 12 ||
-              limits.tokens < budget.tokens || limits.requests < budget.requests ||
-              (limits.tokens === budget.tokens && limits.requests === budget.requests))
-            return false;
-          budgetRaised = true;
-          budget = { ...budget, ...limits };
+          const allowed = !task.groupID && !task.collaboration && !collaboration && !signal.aborted;
+          if (!ledger.expand(limits, allowed)) return false;
           event("budget_changed", { reason, limits, requests: usage.requests, totalTokens: usage.totalTokens });
           return true;
         },
         selectedDraftRunID: reviewDraftRunID,
         modelAvailable: live,
-        runWorkflow: async (name, work, limits = budget) => {
+        runWorkflow: async (name, work, limits = ledger.limits) => {
           transition("executing");
-          const timer = setTimeout(() => controller.abort(new Error("RUN_TIMEOUT")), budget.timeMs);
-          try {
-            return await step(name, () => work({ provider: live ? provider : undefined, signal, usage,
-              contextLimit: contextBudget(provider.model.contextWindow), tracing,
-              canRequest: (reserve) => usage.requests + (reserve?.requests ?? 0) < limits.requests &&
-                usage.totalTokens + (reserve?.tokens ?? 0) < limits.tokens }));
-          } finally { clearTimeout(timer); }
+          return await step(name, () => work({ provider: live ? provider : undefined, signal, usage,
+            contextLimit: contextBudget(provider.model.contextWindow), tracing,
+            canRequest: (reserve) => ledger.canRequest(limits, reserve) }));
         },
         step,
         requestModel: live ? async (context, options) => {
           signal.throwIfAborted();
           const estimatedInput = estimateContext(context.messages);
-          if (usage.requests >= budget.requests || usage.totalTokens + estimatedInput + options.maxTokens > budget.tokens)
+          if (!ledger.canDirectRequest(estimatedInput, options.maxTokens))
             throw new Error("BUDGET_EXHAUSTED");
           const request = ++usage.requests;
           const { phase, maxTokens } = options;
@@ -447,7 +332,7 @@ export class DotRuntime {
             signal: requestSignal, maxTokens, ...directConversationOptions(provider.model),
           });
           const message = await stream.result();
-          recordModelUsage(usage, message.usage);
+          ledger.commitUsage(message.usage);
           const { input, output, cacheRead, cacheWrite } = message.usage;
           event("model_usage", { request, phase, estimatedInput, input, output, cacheRead, cacheWrite });
           requestSignal.throwIfAborted();
@@ -455,39 +340,22 @@ export class DotRuntime {
         } : undefined,
         store: this.store,
         git: this.git,
-        sandbox,
         signal,
-        requestInput: (question) => {
-          pending = question;
-        },
         event,
-        transition,
       });
       if ("status" in execution) {
-        if (execution.status === "completed") event("assistant", { text: execution.receipt.conclusion });
-        return finish(execution.status, execution.receipt, execution.reason, execution.commit);
+        return await finish(execution.status, execution.receipt, execution.reason, execution.commit, execution.status === "completed");
       }
       prepared = execution;
       const policy = execution.policy;
-      if (revalidate) {
-        transition("verifying");
-        const verificationSignal = AbortSignal.any([signal, AbortSignal.timeout(150_000)]);
-        const test = await sandbox.run(task, "test", verificationSignal);
-        signal.throwIfAborted();
-        event("sandbox_finished", { ...test, output: undefined });
-        const outcome = await execution.complete({
-          runID: run.id, conclusion: "已重新验证当前差异。",
-          citations: task.receipt?.citations ?? [], gaps: [], test,
-        });
-        return finish(outcome.status, outcome.receipt, outcome.reason);
-      }
-      const session = this.sessionContext(task.id);
+      const session = this.sessionContext(task.id, lockedProvider);
       const group = task.groupID && !sourceOnly && policy?.allowPeerConsultation !== false ? this.store.get<ChatGroup>("chat_group", task.groupID) : undefined;
       const canConsult = !independentReply && !task.collaboration && group?.memberIDs.includes(memberID) && group.memberIDs.length > 1;
       const consultation = group && canConsult ? consultGroup(group) : undefined;
       const sharedTools = [
         ...(sourceOnly || policy?.useMemory === false ? [] : [searchMemory(this.store,
-          execution.repositorySource ? { ...task, repositoryID: execution.repositorySource.repositoryID } : task)]),
+          execution.repositorySource ? { ...task, repositoryID: execution.repositorySource.repositoryID } : task,
+          (reference) => searchedReviewMemories.set(reference.id, reference))]),
         askUser((question) => { pending = question; }),
         ...(consultation ? [consultation] : []),
       ];
@@ -503,18 +371,17 @@ export class DotRuntime {
         ? task.mode === "chat"
         : execution.executionMode === "conversation";
       const historyPolicy = policy?.history;
-      const history = task.mode === "edit" || sourceOnly || historyPolicy?.messages === 0 ? [] : restoreConversation(
+      const history = sourceOnly || historyPolicy?.messages === 0 ? [] : restoreConversation(
         historyPolicy ? this.store.conversationHistory(task.id, run.id).slice(-historyPolicy.messages)
           : this.store.conversationHistory(task.id, run.id),
         provider.model, historyPolicy?.tokens ?? Math.floor(limit / 2),
       );
       let estimatedInput = 0;
       let requestPhase: "locate" | "evidence" | "summary" | undefined;
-      let inputMultiplier = 1;
       const tools = [...sharedTools, ...execution.tools];
       if (execution.describeTools) {
         const names = tools.map(({ name }) => "- \x60" + name + "\x60");
-        return finish("completed", {
+        return await finish("completed", {
           runID: run.id,
           conclusion: (execution.toolsDescriptionIntro ?? "当前这轮复盘对话挂载了 ") + names.length + " 个工具。\n\n" + names.join("\n"),
           citations: [], gaps: [],
@@ -538,11 +405,7 @@ export class DotRuntime {
         },
         toolExecution: "sequential",
         transformContext: async (messages) => {
-          const remaining = budget.tokens - usage.totalTokens;
-          const budgetTarget = policy?.fitInputToBudget && usage.requests < budget.requests && remaining >= 256
-            ? Math.min(limit, Math.max(0, Math.floor((remaining - 1_024) / inputMultiplier)))
-            : limit;
-          const target = Math.min(budgetTarget, policy?.contextInputLimit ?? limit);
+          const target = ledger.contextInputTarget(limit, policy?.fitInputToBudget, policy?.contextInputLimit);
           const compacted = compactContext(messages, target, policy?.preserveToolResults);
           if (compacted.after > limit) {
             failure = "CONTEXT_LIMIT";
@@ -556,48 +419,44 @@ export class DotRuntime {
         },
         streamFn: (model, context, options) => {
           signal.throwIfAborted();
-          const remaining = budget.tokens - usage.totalTokens;
           const plan = policy?.request?.({
-            remainingTokens: remaining,
-            remainingRequests: budget.requests - usage.requests,
-            remainingTools: budget.tools - toolCalls,
-            plannedInput: estimateContext(context.messages) * inputMultiplier,
-            tokenLimit: budget.tokens,
+            remainingTokens: ledger.remainingTokens(),
+            remainingRequests: ledger.remainingRequests(),
+            remainingTools: ledger.remainingTools(),
+            plannedInput: estimateContext(context.messages) * ledger.inputMultiplier,
+            tokenLimit: ledger.limits.tokens,
           });
           let requestContext = plan?.instruction ? {
             ...context,
             messages: [...context.messages, { role: "user" as const, timestamp: Date.now(), content: plan.instruction }],
           } : context;
-          const updatedRemaining = budget.tokens - usage.totalTokens;
-          const available = Math.min(updatedRemaining, plan?.tokenAllowance ?? updatedRemaining);
-          if (plan?.tokenAllowance !== undefined && available >= 256) {
-            const stageInputLimit = Math.max(0, Math.floor((available - 512) / inputMultiplier));
-            const compacted = compactContext(requestContext.messages, stageInputLimit, policy?.preserveToolResults);
-            if (compacted.after < compacted.before) {
-              event("context_compacted", { before: compacted.before, after: compacted.after, limit: stageInputLimit });
-              requestContext = { ...requestContext, messages: compacted.messages as typeof context.messages };
+          if (plan?.tokenAllowance !== undefined) {
+            const stageInputLimit = ledger.stageInputTarget(plan.tokenAllowance);
+            if (stageInputLimit !== undefined) {
+              const compacted = compactContext(requestContext.messages, stageInputLimit, policy?.preserveToolResults);
+              if (compacted.after < compacted.before) {
+                event("context_compacted", { before: compacted.before, after: compacted.after, limit: stageInputLimit });
+                requestContext = { ...requestContext, messages: compacted.messages as typeof context.messages };
+              }
             }
           }
           estimatedInput = estimateContext(requestContext.messages);
-          const plannedInput = Math.ceil(estimatedInput * inputMultiplier);
-          const requestedOutput = plan?.maxTokens ?? 2_048;
-          const maxTokens = policy?.fitInputToBudget ? Math.min(requestedOutput, available - plannedInput) : requestedOutput;
-          if (usage.requests >= budget.requests || updatedRemaining < maxTokens || maxTokens < 256) {
+          const preflight = ledger.preflight(estimatedInput, plan?.maxTokens ?? 2_048, plan?.tokenAllowance);
+          if (!preflight.ok) {
             failure = "BUDGET_EXHAUSTED";
-            if (usage.requests < budget.requests && available < updatedRemaining &&
-                maxTokens < 256 && updatedRemaining - plannedInput >= 256)
-              failureDetail = "phase_budget";
-            event("budget_stop", { reason: usage.requests >= budget.requests ? "request_limit" : "token_preflight",
+            failureDetail = preflight.detail;
+            event("budget_stop", { reason: preflight.reason,
               phase: plan?.phase, detail: failureDetail,
-              requests: usage.requests, totalTokens: usage.totalTokens, limits: { tokens: budget.tokens, requests: budget.requests } });
+              requests: usage.requests, totalTokens: usage.totalTokens, limits: { tokens: ledger.limits.tokens, requests: ledger.limits.requests } });
             throw new Error(failure);
           }
+          const { plannedInput, maxTokens } = preflight;
           const preferredTool = plan?.tool;
           reservedTool = plan?.reserveToolFor;
           requestPhase = plan?.phase;
           usage.requests++;
           event("model_requested", { request: usage.requests, estimatedInput, plannedInput, maxTokens,
-            phase: plan?.phase, tokenAllowance: plan?.tokenAllowance, reason: plan?.reason, toolCalls });
+            phase: plan?.phase, tokenAllowance: plan?.tokenAllowance, reason: plan?.reason, toolCalls: ledger.toolCalls });
           const conversationOptions = directConversation || preferredTool || plan?.noTools || policy?.useDirectModelOptions
             ? directConversationOptions(model) : {};
           if (plan?.resetAnswer) answerText = "";
@@ -623,42 +482,27 @@ export class DotRuntime {
         beforeToolCall: async (context) => {
           signal.throwIfAborted();
           const name = context.toolCall.name;
-          const canSaveAfterBudget = failure === "BUDGET_EXHAUSTED" && !pending && policy?.saveAfterBudget?.(name);
-          if (reservedTool && (!failure || canSaveAfterBudget)) {
-            const reason = policy?.blockTool?.(name);
-            if (reason) return { block: true, reason };
-            if (budget.tools - toolCalls <= 1 && name !== reservedTool)
-              return { block: true, reason: "剩余工具额度保留给最终提交。" };
-            if (budget.tools - toolCalls <= 0)
-              return { block: true, reason: "已达到本轮工具调用限制。" };
-          }
-          if (canSaveAfterBudget) {
-            if (reservedTool) ++toolCalls;
-            return;
-          }
-          const key = digest([name, context.toolCall.arguments]);
-          repeated.set(key, (repeated.get(key) ?? 0) + 1);
-          if (++toolCalls > budget.tools || repeated.get(key)! > 2)
-            failure = "TOOL_BUDGET_EXHAUSTED";
-          if (failure || pending)
-            return { block: true, reason: failure ?? "USER_REQUIRED" };
-          const reason = !reservedTool && policy?.blockTool?.(name);
-          if (reason) return { block: true, reason };
+          const result = ledger.checkToolCall({
+            name,
+            args: context.toolCall.arguments,
+            reservedTool,
+            canSaveAfterBudget: failure === "BUDGET_EXHAUSTED" && !pending && !!policy?.saveAfterBudget?.(name),
+            currentFailure: failure,
+            pending,
+            blockTool: policy?.blockTool,
+          });
+          failure = result.failure;
+          if (result.block) return { block: true, reason: result.reason };
         },
         finishTurn: () => {
           if (failure || pending || execution.shouldEnd()) return { action: "end" };
-          const action = policy?.finishTurn?.(answerText, budget.requests - usage.requests, budget.tools - toolCalls);
+          const action = policy?.finishTurn?.(answerText, ledger.remainingRequests(), ledger.remainingTools());
           return action === "end" ? { action: "end" } : action === "continue" ? { action: "continue" } : undefined;
         },
       });
       const abort = () => loop.abort();
       signal.addEventListener("abort", abort, { once: true });
-      const timer = setTimeout(
-        () => controller.abort(new Error("RUN_TIMEOUT")),
-        Math.max(budget.timeMs, (task.verification?.timeoutSeconds ?? 0) * 1000 + 30_000),
-      );
       cleanup = () => {
-        clearTimeout(timer);
         signal.removeEventListener("abort", abort);
       };
       loop.subscribe((item) => {
@@ -669,16 +513,20 @@ export class DotRuntime {
         }
         if (item.type === "message_end" && item.message.role === "assistant") {
           stoppedForLength = item.message.stopReason === "length";
-          recordModelUsage(usage, item.message.usage);
-          const { input, output, cacheRead, cacheWrite } = item.message.usage;
-          const actualInput = input + cacheRead + cacheWrite;
-          if (policy?.fitInputToBudget && estimatedInput > 0 && actualInput > 0)
-            inputMultiplier = Math.max(inputMultiplier, Math.min(2, actualInput / estimatedInput));
-          event("model_usage", { request: usage.requests, phase: requestPhase, estimatedInput, input, output, cacheRead, cacheWrite });
-          if (usage.totalTokens > budget.tokens) {
-            failure = "BUDGET_EXHAUSTED";
-            event("budget_stop", { reason: "provider_usage_overrun", requests: usage.requests,
-              totalTokens: usage.totalTokens, limits: { tokens: budget.tokens, requests: budget.requests } });
+          const { input, output, cacheRead, cacheWrite, totalTokens } = item.message.usage;
+          const syntheticError = item.message.stopReason === "error" &&
+            input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0 && totalTokens === 0;
+          if (!syntheticError) {
+            const { exceeded } = ledger.commitUsage(item.message.usage, {
+              calibrate: policy?.fitInputToBudget,
+              estimatedInput,
+            });
+            event("model_usage", { request: usage.requests, phase: requestPhase, estimatedInput, input, output, cacheRead, cacheWrite });
+            if (exceeded) {
+              failure = "BUDGET_EXHAUSTED";
+              event("budget_stop", { reason: "provider_usage_overrun", requests: usage.requests,
+                totalTokens: usage.totalTokens, limits: { tokens: ledger.limits.tokens, requests: ledger.limits.requests } });
+            }
           }
           const text = item.message.content
             .filter((part) => part.type === "text")
@@ -716,17 +564,12 @@ export class DotRuntime {
         ...(task.collaboration ? { peerQuestionFrom: task.collaboration.from, previousPeerAnswer: task.collaboration.previousAnswer } : {}),
         ...(customDot ? { assistant: { name: customDot.name } } : {}),
         question: execution.question ??
-          ((policy?.useLatestQuestion || directConversation || (task.mode !== "edit" && task.status === "completed"))
+          ((policy?.useLatestQuestion || directConversation || task.status === "completed")
             ? question : task.prompt),
         ...(session.authorized ? { userSuppliedSessionNotes: session.notes } : {}),
         commit: execution.repositorySource?.commitSha ?? task.baseCommitSha,
-        ...(task.mode === "edit" ? { allowedPaths: task.allowedPaths } : {}),
         ...(!policy?.useLatestQuestion && task.status !== "completed" && !directConversation ? { answer } : {}),
-        ...(task.mode === "edit" ? {
-          acceptance: task.acceptance,
-          constraints: task.constraints,
-          previousValidationStatus: task.receipt?.test?.status,
-        } : { previousGaps: policy?.carryPreviousGaps === false || task.status === "completed" ? undefined : task.receipt?.gaps }),
+        previousGaps: policy?.carryPreviousGaps === false || task.status === "completed" ? undefined : task.receipt?.gaps,
         handoff: execution.handoff,
       };
       // Plain conversation history is restored as user text. Send the same
@@ -740,10 +583,10 @@ export class DotRuntime {
         : promptData));
       signal.throwIfAborted();
       if (failure === "BUDGET_EXHAUSTED" && policy?.saveAfterBudget && execution.shouldEnd())
-        return finish("completed", execution.receipt(answerText));
+        return await finish("completed", execution.receipt(answerText));
       const receipt = execution.receipt(answerText);
       if (task.mode === "review" && receipt.savedReviewID)
-        return finish("completed", receipt);
+        return await finish("completed", receipt);
       if (failure || loop.state.errorMessage)
         throw new Error(failure ?? "MODEL_FAILED");
       if (!pending && !receipt.conclusion.trim() && (directConversation || task.mode === "review"))
@@ -753,7 +596,7 @@ export class DotRuntime {
         : policy?.acceptsText?.(usedSpecializedTool) && answerText.trim()
           ? { status: "completed" as const, receipt }
           : await execution.complete(receipt);
-      return finish(outcome.status, outcome.receipt, outcome.reason);
+      return await finish(outcome.status, outcome.receipt, outcome.reason, outcome.commit);
     } catch (error) {
       const reason = signal.aborted
         ? String(signal.reason?.message ?? "RUN_CANCELLED")
@@ -761,8 +604,8 @@ export class DotRuntime {
           ? error.message
           : "RUN_FAILED";
       const outcome = prepared?.policy?.failure?.(reason, answerText, failureDetail);
-      if (outcome) return finish(outcome.status, outcome.receipt, outcome.reason);
-      return finish(
+      if (outcome) return await finish(outcome.status, outcome.receipt, outcome.reason, outcome.commit);
+      return await finish(
         reason === "RUN_CANCELLED" ? "cancelled" : "failed",
         {
           runID: run.id,
@@ -776,7 +619,8 @@ export class DotRuntime {
         reason,
       );
     } finally {
-      if (parallelReplies) await parallelReplies;
+      clearTimeout(runTimer);
+      if (groupRun.parallelReplies && !parallelAwaited) await groupRun.parallelReplies;
       cleanup?.();
     }
   }

@@ -47,7 +47,7 @@ export function findRepoEvidence(
             if (evidence.length >= maxSnippets || remaining < 200) return { evidence };
           } catch (error) {
             signal.throwIfAborted();
-            if (!(error instanceof Error) || !["READ_LIMIT", "FILE_NOT_TEXT", "LINE_RANGE_INVALID"].includes(error.message))
+            if (!(error instanceof Error) || !["READ_LIMIT", "FILE_NOT_TEXT", "LINE_RANGE_INVALID", "FILE_NOT_FOUND"].includes(error.message))
               throw error;
           }
         }
@@ -59,9 +59,9 @@ export function findRepoEvidence(
 
 function matchRank(match: { path: string; text: string }, term: string, implementationFirst: boolean) {
   if (implementationFirst) {
+    if (/(?:^|\/)(?:docs\/|readme\b|[^/]*prompt\.[^/]+$)/i.test(match.path)) return 6;
     if (isDefinition(match.text, term) || /^\s*\w+\s*:\s*[^=]+(?:=|$)/.test(match.text)) return -2;
     if (/\bif\b|\breturn\b|\belse\b/.test(match.text)) return -1;
-    if (/(?:^|\/)(?:docs\/|readme\b|[^/]*prompt\.[^/]+$)/i.test(match.path)) return 6;
   }
   return isDefinition(match.text, term) ? -2 : rank(match.path, term);
 }
