@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="Personal Dot 本地多 Agent 协作工作台静态回放：筑码只读源码查证、面试复盘拆解、简历修订与多 Dot 群聊协作演示。">
+    <meta name="theme-color" content="#f8fafc">
+    <meta property="og:type" content="website">
+    <meta property="og:title" content="Personal Dot · 会话展示">
+    <meta property="og:description" content="本地多 Dot 协作工作台静态演示：源码查证、面试复盘、简历修订与群聊协作。">
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23111827'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' font-size='36' fill='%23ffffff'%3E%E2%9C%A6%3C/text%3E%3C/svg%3E">
+    <title>Personal Dot · 会话展示</title>
+    <link rel="stylesheet" href="./assets/workbench.css?v=4b0a77c9">
+    <link rel="stylesheet" href="./styles.css?v=98fc2e61">
+  </head>
+  <body>
+    <div class="shell showcase">
+      <aside class="rail">
+        <div class="brand"><span class="brand-mark">✦</span> Personal Dot</div>
+        <div class="rail-search-actions">
+          <button class="nav" id="open-search" type="button"><span class="search-icon" aria-hidden="true"></span>搜索</button>
+          <button class="nav" id="create-assistant" type="button" aria-label="新建 Dot 或群聊">＋</button>
+        </div>
+        <a class="nav room-link" href="#room"><span class="dot-icon bot-icon room-nav-icon" aria-hidden="true"></span><strong>群聊</strong></a>
+        <h2 class="rail-label rail-section-heading rail-section-dots"><span aria-hidden="true">✦</span>Dots</h2>
+        <nav id="dots" class="rail-entries" aria-label="选择 Dot"></nav>
+        <div id="dot-sessions">
+          <div class="session-list-heading">
+            <h2 class="rail-label rail-section-heading rail-section-sessions"><span aria-hidden="true">✦</span>会话</h2>
+            <button class="primary" id="new-task" type="button">＋ 新建会话</button>
+          </div>
+          <nav id="tasks" aria-label="精选会话"></nav>
+        </div>
+        <div class="rail-footer">
+          <a class="nav" href="#observability"><span class="observability-icon" aria-hidden="true"></span><strong>运行观测</strong></a>
+          <a class="nav" href="#memory"><span class="workspace-memory-icon" aria-hidden="true"></span><strong>工作区记忆</strong></a>
+          <a class="nav" href="#profile"><span class="profile-icon" aria-hidden="true">人</span><strong>个人设置</strong></a>
+          <div class="rail-status"><span class="status-dot"></span> 静态演示</div>
+        </div>
+      </aside>
+      <main class="main" id="conversation-page">
+        <header class="topbar conversation-topbar">
+          <div class="session-heading">
+            <span id="session-avatar" aria-hidden="true"></span>
+            <div class="session-heading-text">
+              <div class="session-title-row"><h1 id="title">筑码</h1><span id="session-name"></span></div>
+              <p id="eyebrow">精选会话</p>
+            </div>
+          </div>
+          <div class="top-actions">
+            <span class="model-chip">会话回放</span>
+            <button class="icon-button" id="show-task-actions" type="button">任务配置</button>
+            <button class="icon-button" id="show-history" type="button">任务记录</button>
+            <button class="icon-button" id="toggle-dot-panel" type="button" aria-controls="task-context" aria-expanded="false">面板</button>
+          </div>
+        </header>
+        <section class="content">
+          <div class="conversation" id="conversation" aria-label="会话消息" aria-live="polite" tabindex="0">
+            <noscript>启用 JavaScript 后即可查看会话。</noscript>
+          </div>
+          <div class="composer"><div class="composer-box replay-note"><span>真实会话节选，已脱敏。</span><button class="action" id="demo-prompt" type="button">试发示例消息</button></div></div>
+        </section>
+      </main>
+      <main class="workspace-memory" id="workspace-memory" hidden aria-labelledby="workspace-title">
+        <div class="workspace-content workspace-library">
+          <header class="workspace-header">
+            <h1 id="workspace-title"><span class="workspace-title-spark" aria-hidden="true">✦</span>工作区长期记忆</h1>
+            <button class="memory-button" id="shared-memories" type="button">通用记忆</button>
+          </header>
+          <div class="workspace-scope">
+            <label for="workspace-select">当前工作区</label>
+            <select id="workspace-select">
+              <option value="zhuma">筑码 · 关联项目</option>
+              <option value="resume">简历 · 已保存简历</option>
+              <option value="review">复盘 · 已收录面经</option>
+            </select>
+          </div>
+          <div class="workspace-toolbar"><label class="sr-only" for="workspace-search">搜索当前工作区</label><input id="workspace-search" type="search" placeholder="搜索当前工作区…"></div>
+          <div class="workspace-columns">
+            <div id="workspace-items" aria-label="记忆条目"></div>
+            <section id="workspace-detail" aria-label="记忆详情"></section>
+          </div>
+        </div>
+      </main>
+      <main class="main" id="secondary-page" hidden>
+        <header class="topbar"><h1 id="secondary-title"></h1></header>
+        <div class="workspace-content" id="secondary-content"></div>
+      </main>
+      <aside class="context dot-panel" id="task-context" aria-labelledby="dot-panel-title" hidden>
+        <header class="context-header dot-panel-header">
+          <span id="dot-panel-avatar" aria-hidden="true"></span><strong id="dot-panel-title">Dot 面板</strong>
+          <button class="icon-button" id="close-dot-panel" type="button" aria-label="关闭 Dot 面板">×</button>
+        </header>
+        <div class="context-body">
+          <nav class="dot-panel-tabs" id="showcase-panel-tabs" aria-label="Dot 面板内容"></nav>
+          <section id="showcase-panel-body"></section>
+        </div>
+      </aside>
+    </div>
+    <dialog id="showcase-dialog" aria-labelledby="showcase-dialog-title">
+      <h2 id="showcase-dialog-title"></h2>
+      <div id="showcase-dialog-body"></div>
+      <form method="dialog"><button class="action" type="submit">关闭</button></form>
+    </dialog>
+    <script src="./assets/replay.js?v=542cfead" defer></script>
+  </body>
+</html>

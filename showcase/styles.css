@@ -1,0 +1,70 @@
+.showcase #dots { display: grid; gap: 6px; }
+.showcase .dot, .showcase .session-link { text-decoration: none; }
+.showcase #tasks .session-link { padding-inline-end: 7px; white-space: normal; }
+.showcase .replay-note { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 10px 13px; color: var(--muted); font-size: 13px; }
+.showcase .room-link, .showcase .rail-footer a { text-decoration: none; }
+.showcase .room-link.active, .showcase .rail-footer a.active { background: var(--surface-active, rgba(15, 23, 42, 0.08)); font-weight: 600; }
+.showcase .rail-footer a.nav {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 6px 10px;
+  box-sizing: border-box;
+  font-size: 13px;
+}
+.showcase .rail-footer .observability-icon,
+.showcase .rail-footer .workspace-memory-icon,
+.showcase .rail-footer .profile-icon {
+  width: 26px;
+  height: 26px;
+  box-sizing: border-box;
+  flex: none;
+}
+.showcase .rail-footer .profile-icon { font-size: 13px; line-height: 1; }
+.showcase .observability-icon {
+  display: inline-flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 2px;
+  padding: 5px 4px;
+  border: 2px solid var(--ink);
+  background: var(--white);
+}
+.showcase .observability-icon::before,
+.showcase .observability-icon::after {
+  content: "";
+  width: 3px;
+  background: var(--ink);
+}
+.showcase .observability-icon::before { height: 6px; box-shadow: 5px -4px 0 var(--ink); }
+.showcase .observability-icon::after { height: 11px; margin-left: 5px; }
+.showcase .conversation { padding-bottom: 24px; }
+.showcase .workspace-header { flex-wrap: wrap; }
+.showcase #showcase-panel-body { display: grid; gap: 8px; }
+.showcase .showcase-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 12px; }
+.showcase .showcase-metric { padding: 12px 14px; border: 2px solid var(--ink); background: var(--white); display: grid; gap: 4px; }
+.showcase .showcase-metric span { font-size: 12px; color: var(--muted); }
+.showcase .showcase-metric strong { font-size: 20px; line-height: 1.2; }
+.showcase .showcase-secondary-stack { display: grid; gap: 12px; }
+.showcase .showcase-secondary-stack .workspace-card { margin-top: 0; }
+#showcase-dialog { max-height: calc(100dvh - 32px); overflow: auto; }
+#showcase-dialog h2 { margin-top: 0; }
+#showcase-dialog-body, .showcase-results { display: grid; gap: 8px; margin: 12px 0; }
+#showcase-dialog-body input { width: 100%; }
+.showcase .bubble:not(.markdown) { white-space: pre-wrap; }
+.showcase .bubble details { margin-top: 12px; }
+.showcase #session-name { overflow-wrap: anywhere; }
+@media (min-width: 581px) and (max-width: 1000px) {
+  .showcase .main { height: calc(100dvh - 36px); }
+}
+@media (max-width: 580px) {
+  .showcase .rail, .showcase .main { width: 100%; }
+  .showcase #dots { grid-column: 1 / -1; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .showcase #dots .dot { height: auto; grid-template-columns: auto minmax(0, 1fr); }
+  .showcase #dots .dot small { display: none; }
+  .showcase #dot-sessions { grid-column: 1 / -1; }
+  .showcase .rail-search-actions, .showcase .room-link { min-width: 0; }
+  .showcase .workspace-memory { width: 100%; }
+  .showcase .main { height: 78dvh; }
+}
