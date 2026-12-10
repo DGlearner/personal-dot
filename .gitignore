@@ -4,3 +4,5 @@ dist/
 .npm-cache/
 .env
 *.log
+/dev/null
+/.workbuddy/memory/2026-12-05.md

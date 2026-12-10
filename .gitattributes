@@ -1,0 +1,4 @@
+/scripts/build-showcase.mjs text eol=lf
+/scripts/showcase-*.mjs text eol=lf
+/showcase/*.html text eol=lf
+/showcase/*.css text eol=lf
