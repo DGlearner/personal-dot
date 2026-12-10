@@ -49,7 +49,8 @@ export function namedReviewSave(text: string) {
   const title = match?.[1]?.trim();
   if (!title) return;
   const count = text.match(/([一二三四五六七八九十]+|\d+)\s*(?:个问题|个)?组/)?.[1];
-  return { title, count: count ? groupNumber(count) : undefined };
+  const parsedCount = count ? groupNumber(count) : undefined;
+  return { title, count: parsedCount && Number.isInteger(parsedCount) && parsedCount > 0 ? parsedCount : undefined };
 }
 
 export function suggestedReviewTitle(conclusion: string) {
@@ -59,7 +60,12 @@ export function suggestedReviewTitle(conclusion: string) {
 }
 
 export function groupNumber(value: string) {
-  if (/^\d+$/.test(value)) return Number(value);
+  if (/^\d+$/.test(value)) {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : Number.NaN;
+  }
+  if (!/^(?:[一二三四五六七八九]?十[一二三四五六七八九]?|[一二三四五六七八九])$/.test(value))
+    return Number.NaN;
   const digits = "零一二三四五六七八九";
   const tens = value.indexOf("十");
   if (tens < 0) return digits.indexOf(value);
@@ -129,7 +135,7 @@ export function continueSavedReview(review: InterviewReview, saved: ReviewMemory
   return { ...review, continuation: { memoryID: saved.id, baseDigest: digest(saved.review) } };
 }
 
-export function appliedReviewContinuation(store: Store, runID: string) {
+function appliedReviewContinuation(store: Store, runID: string) {
   const applied = store.get<{ memoryID: string }>("workspace_review_continuation", runID);
   return applied ? store.get<ReviewMemory>("workspace_review", applied.memoryID) : undefined;
 }
@@ -175,6 +181,35 @@ export function confirmedReviewDraft(
   return { id: latest.id, taskID, title, reviewedAt: latest.reviewedAt, review };
 }
 
+export function extractSearchTerms(review: InterviewReview): string[] {
+  const sources = [review.quote, ...(review.segments ?? []).map((segment) => segment.quote)].filter(Boolean);
+  if (!sources.length) return [];
+  const terms: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string) => {
+    const token = raw.normalize("NFKC").trim();
+    const key = token.toLowerCase();
+    if (token.length < 2 || token.length > 24 || seen.has(key)) return;
+    seen.add(key);
+    terms.push(token);
+  };
+  for (const text of sources) {
+    for (const match of text.matchAll(/[a-zA-Z0-9][a-zA-Z0-9._+-]{1,23}/g)) {
+      push(match[0]);
+      if (terms.length >= 40) return terms;
+    }
+    for (const chunk of text.split(/[\s,，、。！？!?:：;；/\\|()（）「」“”"'\[\]·\-]+/)) {
+      const cleaned = chunk.replace(/^(?:请问|那个|这个|就是|然后|其实|大概|应该|那么|如果|因为|所以)+/, "")
+        .replace(/(?:的|了|吗|呢|啊|吧|嘛)+$/, "");
+      if (/^[\u4e00-\u9fa5a-zA-Z0-9._+-]{2,24}$/.test(cleaned)) {
+        push(cleaned);
+        if (terms.length >= 40) return terms;
+      }
+    }
+  }
+  return terms;
+}
+
 export function saveReviewMemory(
   store: Store, candidate: ReviewCandidate, title: string,
   metadata: { interviewDate?: string; notes?: string } = {},
@@ -186,12 +221,14 @@ export function saveReviewMemory(
         !store.currentReviewDrafts(candidate.taskID).some(({ id }) => id === candidate.id)))
     throw new Error("REVIEW_DRAFT_STALE");
   const review = withInterviewReviewFormat(candidate.review);
+  const searchTerms = extractSearchTerms(candidate.review);
   const breakdown = review.breakdown && {
     mode: review.breakdown.mode, groups: review.breakdown.groups, revisedFrom: review.breakdown.revisedFrom,
     prefixMarkdown: review.breakdown.prefixMarkdown,
   };
   const record: ReviewMemory = {
     ...candidate, title, ...metadata, savedAt: now(),
+    ...(searchTerms.length ? { searchTerms } : {}),
     review: {
       draftID: review.draftID, quote: "", feedback: review.feedback, practice: review.practice, breakdown,
       summaryMarkdown: review.summaryMarkdown,
@@ -205,10 +242,12 @@ export function saveReviewMemory(
     if (applied) return applied;
     const original = store.require<ReviewMemory>("workspace_review", continuation.memoryID);
     if (digest(original.review) !== continuation.baseDigest) throw new Error("REVIEW_CONFLICT");
+    const mergedTerms = [...new Set([...(original.searchTerms ?? []), ...searchTerms])].slice(0, 40);
     const saved = store.put<ReviewMemory>("workspace_review", {
       ...original,
       reviewedAt: record.reviewedAt,
       savedAt: record.savedAt,
+      ...(mergedTerms.length ? { searchTerms: mergedTerms } : {}),
       review: { ...record.review, draftID: original.review.draftID },
     });
     store.put("workspace_review_continuation", { id: candidate.id, memoryID: saved.id });

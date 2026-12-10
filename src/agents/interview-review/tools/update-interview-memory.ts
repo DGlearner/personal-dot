@@ -23,7 +23,7 @@ function removeGroup(review: InterviewReview, number: number, runID: string): In
   const groups = review.breakdown?.groups ?? groupInterviewSegments(segments);
   const prefix = review.breakdown?.prefixMarkdown ?? (groups.length ? "" : review.summaryMarkdown ?? "");
   const headings = [...prefix.matchAll(sectionHeading)];
-  if (prefix && (!headings.length || headings.some((entry, index) => groupNumber(entry[1] ?? entry[2]!) !== index + 1))) return;
+  if (prefix && ((headings.length === 0 && !groups.length) || headings.some((entry, index) => groupNumber(entry[1] ?? entry[2]!) !== index + 1))) return;
   if (groups.length + headings.length <= 1) return;
   const group = groups.find((entry) => entry.number === number);
   if (!group && (number < 1 || number > headings.length)) return;
@@ -31,9 +31,16 @@ function removeGroup(review: InterviewReview, number: number, runID: string): In
   const remainingSegments = group
     ? [...segments.slice(0, group.startIndex), ...segments.slice(group.endIndex)] : segments;
   const remainingPrefix = group ? prefix : [prefix.slice(0, headings[0]!.index).trim(), ...headings
-    .map((entry, index) => ({ body: prefix.slice(entry.index + entry[0].length, headings[index + 1]?.index).trimEnd(), title: entry[3]!, number: index + 1 }))
+    .map((entry, index) => ({
+      body: prefix.slice(entry.index + entry[0].length, headings[index + 1]?.index).trimEnd(),
+      title: entry[3]!,
+      legacyQuestion: entry[2] !== undefined,
+      number: index + 1,
+    }))
     .filter((entry) => entry.number !== number)
-    .map((entry, index) => `### ${groupOrdinal(index + 1)}、${entry.title}${entry.body}`)]
+    .map((entry, index) => entry.legacyQuestion
+      ? `### ${groupOrdinal(index + 1)}、面试问答\n**Q：${entry.title}**${entry.body}`
+      : `### ${groupOrdinal(index + 1)}、${entry.title}${entry.body}`)]
     .filter(Boolean).join("\n\n");
   const remainingGroups = groupInterviewSegments(remainingSegments, headings.length - (group ? 0 : 1));
   return withInterviewReviewFormat({
@@ -48,7 +55,11 @@ function removeGroup(review: InterviewReview, number: number, runID: string): In
 
 export function savedReviewUpdateCommand(input: string) {
   const deletion = input.trim().match(/^(?:请|帮我)?\s*(?:删除|删掉|移除)(?:已收录的?)?面经\s*[「『]([^」』\r\n]+)[」』]\s*(?:的)?\s*第\s*([一二三四五六七八九十]+|\d+)\s*(?:个\s*)?(?:问题组|组|题)[。！!]*$/);
-  if (deletion) return { target: deletion[1]!, operation: "remove_group" as const, groupNumber: groupNumber(deletion[2]!) };
+  if (deletion) {
+    const num = groupNumber(deletion[2]!);
+    if (Number.isInteger(num) && num >= 1)
+      return { target: deletion[1]!, operation: "remove_group" as const, groupNumber: num };
+  }
   const append = input.trim().match(/^(?:请|帮我)?\s*(?:给|向)面经\s*[「『]([^」』\r\n]+)[」』]\s*(?:追加|补充)[：:\n]\s*([\s\S]+)$/);
   if (append) return { target: append[1]!, operation: "append" as const, transcript: append[2]! };
 }

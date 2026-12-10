@@ -5,10 +5,10 @@ type Normalized = { text: string; rawStarts: number[]; rawEnds: number[] };
 const questionPattern = /[？?]|为什么|怎么|如何|什么|哪个|是否|有没有|多少|能不能|可以吗|吗/;
 const challengePattern = /你确定|只做|还不够|真的吗|没有想清楚|没考虑|没专门做过/;
 const followUpPattern = /那|然后|只做|如果|还有|继续|具体|怎么|为什么/;
-const interviewerPattern = /^(面试官|面试者|hr| interviewer)\s*[:：]/i;
-const candidatePattern = /^(我|候选人|candidate)\s*[:：]/i;
+const interviewerPattern = /^(面试官|hr|interviewer)\s*[:：]/i;
+const candidatePattern = /^(我|面试者|候选人|candidate)\s*[:：]/i;
 
-export function normalizeInterviewText(sourceText: string): Normalized {
+function normalizeInterviewText(sourceText: string): Normalized {
   const chars: string[] = [];
   const rawStarts: number[] = [];
   const rawEnds: number[] = [];
@@ -50,7 +50,7 @@ function splitRanges(text: string): Array<[number, number]> {
     start = end;
   };
   for (let index = 0; index < text.length; index++) {
-    if (index > start && /^(?:面试官|面试者|候选人|我)\s*[:：]/.test(text.slice(index))) {
+    if (index > start && /^(?:面试官|面试者|候选人|我|interviewer|candidate|hr)\s*[:：]/i.test(text.slice(index))) {
       push(index);
       continue;
     }
@@ -115,7 +115,6 @@ export function buildTextDraft(sourceText: string): InterviewTextDraft {
         unit.parentUnitID = parentQuestion.unitID;
         relations.push({ from: parentQuestion.unitID, to: unit.unitID, type: "follow_up" });
         if (challengePattern.test(text)) {
-          unit.reasons.push("challenge_phrase");
           relations.push({ from: parentQuestion.unitID, to: unit.unitID, type: "challenge" });
         }
       }

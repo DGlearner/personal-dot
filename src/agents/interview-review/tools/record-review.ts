@@ -23,8 +23,8 @@ export function recordReview(
       }), { minItems: 1, maxItems: 12 })),
     }),
     async (candidate) => {
-      if (!transcript.includes(candidate.quote) ||
-          candidate.segments?.some(({ quote }) => !transcript.includes(quote)))
+      if (!candidate.quote.trim() || !transcript.includes(candidate.quote) ||
+          candidate.segments?.some(({ quote }) => !quote.trim() || !transcript.includes(quote)))
         throw new Error("QUOTE_NOT_FOUND");
       save(candidate);
       return { saved: true };

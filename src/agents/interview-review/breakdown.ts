@@ -48,7 +48,6 @@ if (!skill) {
   throw new Error("Pi SDK could not discover interview-transcript-split." + (details ? " " + details : ""));
 }
 export const transcriptSkill = { id: skill.name, name: "面试转写拆分" };
-export const interviewReviewTemplate = readFileSync(join(skill.baseDir, "assets/review-template.md"), "utf8").trim();
 const instructions = [
   readFileSync(skill.filePath, "utf8").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").trim(),
   readFileSync(join(skill.baseDir, "references/transcript-processing.md"), "utf8").trim(),
@@ -79,7 +78,7 @@ async function fillMissingAssessments(
     return [{ answerIndex, question: question.analysis || question.quote.slice(0, 180), answer: segment.analysis }];
   });
   const batchSize = Math.min(3, Math.max(1, Math.floor(contextLimit / 850)));
-  for (let offset = 0; offset < missing.length && canRequest(); offset += batchSize) {
+  for (let offset = 0; offset < missing.length && canRequest({ requests: 1, tokens: 2048 }); offset += batchSize) {
     signal.throwIfAborted();
     const batch = missing.slice(offset, offset + batchSize);
     const allowed = new Set(batch.map(({ answerIndex }) => answerIndex));
@@ -93,10 +92,18 @@ async function fillMissingAssessments(
       const { onPayload } = directConversationOptions(provider.model);
       const stream = await provider.streamFn(provider.model, context, {
         maxTokens: 2048, signal,
-        ...(onPayload ? { onPayload: (payload: unknown) => ({
-          ...onPayload(payload),
-          tool_choice: { type: "function", function: { name: assessmentTool } },
-        }) } : {}),
+        ...(provider.model.api === "openai-completions" || provider.model.api === "openai-responses" ? {
+          onPayload(payload: unknown) {
+            const adjusted = onPayload?.(payload) ?? payload;
+            if (!adjusted || typeof adjusted !== "object" || Array.isArray(adjusted)) return adjusted;
+            return {
+              ...adjusted as Record<string, unknown>,
+              tool_choice: provider.model.api === "openai-completions"
+                ? { type: "function", function: { name: assessmentTool } }
+                : { type: "function", name: assessmentTool },
+            };
+          },
+        } : onPayload ? { onPayload } : {}),
       });
       const message = await stream.result();
       signal.throwIfAborted();
@@ -145,12 +152,17 @@ export function reviseInterviewSegments(
   notes: string[],
 ): InterviewReview {
   const previous = original.segments ?? [];
-  const adjusted = revised.map((segment, index) => ({
-    ...segment,
-    kind: index === 0 && segment.kind === "follow_up" ? "question" as const : segment.kind,
-    start: offset + segment.start!,
-    end: offset + segment.end!,
-  }));
+  let seenQuestion = false;
+  const adjusted = revised.map((segment) => {
+    const promoted = !seenQuestion && segment.kind === "follow_up";
+    if (segment.kind === "question" || promoted) seenQuestion = true;
+    return {
+      ...segment,
+      kind: promoted ? "question" as const : segment.kind,
+      start: offset + segment.start!,
+      end: offset + segment.end!,
+    };
+  });
   const segments = [...previous.slice(0, group.startIndex), ...adjusted, ...previous.slice(group.endIndex)];
   const groups = groupInterviewSegments(segments, (original.breakdown?.groups?.[0]?.number ?? 1) - 1);
   return withInterviewReviewFormat({
@@ -257,7 +269,8 @@ export async function breakDownInterview(
               const head = unit.startQuote.trim();
               const tail = unit.endQuote.trim();
               const first = text.indexOf(head, cursor);
-              const last = head === tail ? first : text.indexOf(tail, first);
+              const afterHead = first >= 0 && head !== tail ? text.indexOf(tail, first + head.length) : -1;
+              const last = first < 0 ? -1 : head === tail ? first : afterHead >= 0 ? afterHead : text.indexOf(tail, first);
               if (first < 0 || last < 0) {
                 invalidQuotes++;
                 continue;

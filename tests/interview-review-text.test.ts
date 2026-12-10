@@ -40,6 +40,7 @@ test("review chat keeps conversation context when switching between ordinary que
   let restoredQuestionText: string | undefined;
   const transcript = "面试官：如何处理缓存击穿？候选人：用互斥锁合并回源。";
   const outlineRequest = "所有问题只要按时间顺序，出现一次即可，不要重复罗列";
+  const draftFollowUp = "把我刚贴的问答再做成一份可核对的题组版吧";
   const outline = "按时间顺序只保留一次：\n\n1. 缓存击穿与互斥锁\n\n需要我按这份去重后的清单重新生成面经草稿吗？确认后我出完整版。";
   let approvedOutlineSeen: string | undefined;
   const unsolicitedDraft = "### 一、普通问答\n**Q：缓存是什么？**\n- 历史回答：缓存用于复用数据。\n\n最后确认：标题用「临时稿」，落盘吗？回「确认」我就写入。";
@@ -79,9 +80,12 @@ test("review chat keeps conversation context when switching between ordinary que
         ? [{ type: "toolCall" as const, id: "assess", name: "record_missing_assessments", arguments: { assessments: [
             { answerIndex: 1, assessment: { direction: "方向正确", correctness: "correct", reason: "避免重复回源", gaps: [] } },
           ] } }]
+        : payload.question === draftFollowUp
+        ? [{ type: "toolCall" as const, id: "resolve", name: "resolve_interview_request",
+          arguments: { action: "draft_review", transcript } }]
         : [{ type: "text" as const, text: payload.question === "面试中常说的缓存击穿是什么？"
           ? unsolicitedDraft : payload.question === outlineRequest ? outline : "普通知识回答。" }];
-      const reason = extracting || assessing ? "toolUse" : "stop";
+      const reason = extracting || assessing || payload.question === draftFollowUp ? "toolUse" : "stop";
       const stream = createAssistantMessageEventStream();
       stream.push({ type: "done", reason, message: {
         role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
@@ -133,6 +137,11 @@ test("review chat keeps conversation context when switching between ordinary que
     assert.equal(approvedOutlineSeen, outline.split("\n\n").slice(0, 2).join("\n\n"));
     assert.equal(generated.receipt?.review?.breakdown?.groups?.length, 1);
     assert.equal(generated.receipt?.review?.draftID, reviewed.receipt?.review?.draftID);
+    const routedDraft = await send(draftFollowUp);
+    assert.equal(approvedOutlineSeen, draftFollowUp);
+    assert.equal(routedDraft.receipt?.review?.draftID, reviewed.receipt?.review?.draftID);
+    assert.ok(store.events(task.id, 0).some(({ type, runID, data }) =>
+      runID === routedDraft.runID && type === "tool_started" && data.name === "resolve_interview_request"));
     assert.equal(store.list("workspace_review").length, 0);
     assert.ok((await send("确认")).receipt?.savedReviewID);
     assert.equal(store.list("workspace_review").length, 1);
@@ -615,8 +624,10 @@ test("long review is split across model requests and only enters memory after na
     for (const [question, expected] of [
       ["现在有什么落盘的面经", "深信服二面复盘"],
       ["现在有什么已经落盘的了", "深信服二面复盘"],
+      ["能检索到哪些面经？", "深信服二面复盘"],
       ["查一下深信服的面经", "深信服二面复盘"],
       ["打开「深信服二面复盘」", "历史回答：只恢复了历史记录。"],
+      ["看看深信服那一份", "历史回答：只恢复了历史记录。"],
       ["查一下不存在的公司的面经", "没有找到"],
     ]) {
       const requested = await post(lookupURL + "/runs", { answer: question });
@@ -624,6 +635,15 @@ test("long review is split across model requests and only enters memory after na
       const result = await waitForRun(lookupURL);
       assert.ok(result.task.receipt.conclusion.includes(expected), result.task.receipt.conclusion);
       assert.equal(result.run.usage.requests, 0);
+      const references = result.task.receipt.reviewMemoryReferences;
+      if (question.startsWith("打开") || question.startsWith("看看"))
+        assert.deepEqual(references, [{ id: revised.runID, title: "深信服二面复盘", access: "read" }]);
+      else if (question === "查一下深信服的面经")
+        assert.deepEqual(references, [{ id: revised.runID, title: "深信服二面复盘", access: "search" }]);
+      else if (question.startsWith("现在") || question.startsWith("能检索"))
+        assert.deepEqual(references, (await get(memoryURL)).json().saved.map(({ id, title }: { id: string; title: string }) =>
+          ({ id, title, access: "search" })));
+      else assert.equal(references, undefined);
     }
 
     assert.equal((await post(taskURL + "/runs", { answer: "补充面经" })).statusCode, 202);
@@ -733,7 +753,7 @@ test("long review is split across model requests and only enters memory after na
       assert.equal((await post(lookupURL + "/runs", { answer })).statusCode, 202);
       const inventory = await waitForRun(lookupURL);
       assert.equal(inventory.run.usage.requests, 0);
-      assert.match(inventory.task.receipt.conclusion, /挂载了 6 个工具/);
+      assert.match(inventory.task.receipt.conclusion, /挂载了 7 个工具/);
       assert.match(inventory.task.receipt.conclusion, /update_interview_memory/);
     }
     for (const answer of ["目前是否有能够修改某一份面经的能力", "现在你应该可以保存好后，我再让你续写已保存的那一份了是吧"]) {

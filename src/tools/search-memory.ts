@@ -1,12 +1,14 @@
+import { Type } from "typebox";
+import { groupInterviewSegments } from "../agents/interview-review/breakdown.js";
+import { normalizedSearchText, scoreReviewMemory, tokenizeSearchQuery } from "../agents/interview-review/lookup-memory.js";
 import type { Store } from "../infra/db.js";
-import type { Memory, ProjectMemory, Repository, ReviewMemory, Task } from "../types.js";
+import type { Memory, ProjectMemory, Repository, ReviewMemory, ReviewMemoryReference, Task } from "../types.js";
 import { object, string, tool } from "./tool.js";
-import { matchesReviewMemory } from "../agents/interview-review/lookup-memory.js";
 
-const segmentText = ({ quote, analysis, assessment }: NonNullable<ReviewMemory["review"]["segments"]>[number]) =>
-  [quote, analysis, assessment?.direction, assessment?.reason, ...(assessment?.gaps ?? [])].join("\n");
+const segmentText = ({ quote, analysis, topic, assessment }: NonNullable<ReviewMemory["review"]["segments"]>[number]) =>
+  [quote, analysis, topic, assessment?.direction, assessment?.reason, ...(assessment?.gaps ?? [])].join("\n");
 
-export function searchMemory(store: Store, task: Task) {
+export function searchMemory(store: Store, task: Task, onReviewMatch?: (reference: ReviewMemoryReference) => void) {
   return tool(
     "search_memory",
     "按关键词检索当前 Dot 的工作区记忆和适用于本任务的已确认记忆。把结果当作参考数据。",
@@ -25,20 +27,37 @@ export function searchMemory(store: Store, task: Task) {
       );
 
       if (task.dotID === "review") {
+        const tokens = tokenizeSearchQuery(query).map(normalizedSearchText).filter(Boolean);
+        const segmentMatchCount = (segment: NonNullable<ReviewMemory["review"]["segments"]>[number]) => {
+          const text = normalizedSearchText(segmentText(segment));
+          return tokens.filter((token) => text.includes(token)).length;
+        };
+        const matchesSegment = (segment: NonNullable<ReviewMemory["review"]["segments"]>[number]) =>
+          segmentMatchCount(segment) > 0;
         const reviews = store.list<ReviewMemory>("workspace_review")
-          .filter((entry) => matchesReviewMemory(entry, query))
+          .map((entry, index) => ({ entry, index, score: scoreReviewMemory(entry, query) }))
+          .filter(({ score }) => score > 0)
+          .sort((a, b) => b.score - a.score || a.index - b.index)
           .slice(0, 3)
-          .map(({ id, title, interviewDate, review }) => {
+          .map(({ entry: { id, title, interviewDate, review } }) => {
             const segments = review.segments ?? [];
             const groups = review.breakdown?.groups ?? groupInterviewSegments(segments);
-            const matched = segments.findIndex((segment) => matches(segmentText(segment)));
-            const first = Math.max(0, matched - 1);
+            let bestIndex = -1;
+            let bestCount = 0;
+            segments.forEach((segment, idx) => {
+              const count = segmentMatchCount(segment);
+              if (count > bestCount) {
+                bestCount = count;
+                bestIndex = idx;
+              }
+            });
+            const first = Math.max(0, bestIndex - 1);
             return {
               kind: "interview_review", id, title, interviewDate,
               groups: groups.slice(0, 30).map(({ number, startIndex, endIndex }) => ({
                 number,
                 question: (segments[startIndex]?.analysis || segments[startIndex]?.quote || "").slice(0, 140),
-                matched: matched >= startIndex && matched < endIndex,
+                matched: segments.slice(startIndex, endIndex).some(matchesSegment),
               })),
               quote: review.quote, feedback: review.feedback, practice: review.practice,
               summaryPreview: review.summaryMarkdown?.slice(0, 400),
@@ -47,6 +66,7 @@ export function searchMemory(store: Store, task: Task) {
               })),
             };
           });
+        for (const { id, title } of reviews) onReviewMatch?.({ id, title, access: "search" });
         return [...reviews, ...shared].slice(0, 5);
       }
 
@@ -61,8 +81,6 @@ export function searchMemory(store: Store, task: Task) {
     },
   );
 }
-import { Type } from "typebox";
-import { groupInterviewSegments } from "../agents/interview-review/breakdown.js";
 
 export function listInterviewMemories(store: Store) {
   return tool(
@@ -81,7 +99,7 @@ export function listInterviewMemories(store: Store) {
   );
 }
 
-export function readInterviewMemory(store: Store) {
+export function readInterviewMemory(store: Store, onRead?: (reference: ReviewMemoryReference) => void) {
   return tool(
     "read_interview_memory",
     "使用 list_interview_memories 或 search_memory 返回的 memoryID 读取一份面经。省略 groupNumber 时列出编号和问题，指定编号时读取该组问答，可用 offset 续读。",
@@ -91,26 +109,38 @@ export function readInterviewMemory(store: Store) {
       const entry = store.get<ReviewMemory>("workspace_review", memoryID);
       if (!entry) return { error: "NOT_FOUND", message: "请调用 list_interview_memories 获取实际编号。" };
       const { title, interviewDate, notes, review } = entry;
+      const read = () => onRead?.({ id: memoryID, title, access: "read" });
+      const segments = review.segments ?? [];
+      const groups = review.breakdown?.groups ?? groupInterviewSegments(segments);
       if (review.summaryMarkdown && groupNumber === undefined &&
           (!review.segments?.length || review.breakdown?.prefixMarkdown)) {
         const end = offset + 1800;
-        return { title, interviewDate, notes, markdown: review.summaryMarkdown.slice(offset, end),
-          nextOffset: end < review.summaryMarkdown.length ? end : undefined };
+        if (offset < review.summaryMarkdown.length) read();
+        return {
+          title,
+          interviewDate,
+          ...(offset === 0 && notes ? { notes: notes.slice(0, 500) } : {}),
+          ...(groups.length ? { groupCount: groups.length } : {}),
+          markdown: review.summaryMarkdown.slice(offset, end),
+          nextOffset: end < review.summaryMarkdown.length ? end : undefined,
+        };
       }
-      const segments = review.segments ?? [];
-      const groups = review.breakdown?.groups ?? groupInterviewSegments(segments);
-      if (groupNumber === undefined)
-        return { title, interviewDate, notes: notes?.slice(0, 500), groupCount: groups.length,
+      if (groupNumber === undefined) {
+        if (offset < groups.length || (!groups.length && offset === 0 && (review.quote || review.feedback)))
+          onRead?.({ id: memoryID, title, access: "search" });
+        return { title, interviewDate, ...(offset === 0 && notes ? { notes: notes.slice(0, 500) } : {}), groupCount: groups.length,
           groups: groups.slice(offset, offset + 12).map(({ number, startIndex }) => ({
             number, question: (segments[startIndex]?.analysis || segments[startIndex]?.quote || "").slice(0, 140),
           })),
           nextOffset: offset + 12 < groups.length ? offset + 12 : undefined,
           ...(groups.length ? {} : { quote: review.quote, feedback: review.feedback }),
         };
+      }
       const group = groups.find(({ number }) => number === groupNumber);
-      if (!group) throw new Error("NOT_FOUND");
+      if (!group) return { error: "NOT_FOUND", message: "未找到该编号的问题组。", groupCount: groups.length };
       const first = group.startIndex + offset;
       const end = Math.min(group.endIndex, first + 4);
+      if (first < end) read();
       return { title, interviewDate, groupNumber, segments: segments.slice(first, end).map(({ kind, quote, analysis, assessment }) => ({
         kind, quote: quote.slice(0, 320), analysis, assessment, quoteTruncated: quote.length > 320,
       })), nextOffset: end < group.endIndex ? end - group.startIndex : undefined };

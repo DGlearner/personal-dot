@@ -5,7 +5,7 @@ export const string = (maxLength = 500) => Type.String({ minLength: 1, maxLength
 export const object = <T extends Record<string, TSchema>>(shape: T) =>
   Type.Object(shape, { additionalProperties: false });
 const result = (data: unknown) => ({
-  content: [{ type: "text" as const, text: JSON.stringify(data) }],
+  content: [{ type: "text" as const, text: JSON.stringify(data) ?? "null" }],
   details: {},
 });
 export const tool = <T extends TSchema>(
