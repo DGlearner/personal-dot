@@ -1,6 +1,10 @@
 .showcase #dots { display: grid; gap: 6px; }
-.showcase .dot, .showcase .session-link { text-decoration: none; }
+.showcase .dot, .showcase .session-link, .showcase .dot-review-memory-entry { text-decoration: none; color: inherit; }
+.showcase #tasks { display: grid; gap: 4px; }
 .showcase #tasks .session-link { padding-inline-end: 7px; white-space: normal; }
+.showcase #dot-panel-builtin { display: flex; flex-wrap: wrap; gap: 6px; }
+.showcase .group-members { margin-bottom: 14px; }
+.showcase .memory-entry time { display: block; }
 .showcase .replay-note { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 10px 13px; color: var(--muted); font-size: 13px; }
 .showcase .room-link, .showcase .rail-footer a { text-decoration: none; }
 .showcase .room-link.active, .showcase .rail-footer a.active { background: var(--surface-active, rgba(15, 23, 42, 0.08)); font-weight: 600; }
@@ -42,10 +46,27 @@
 .showcase .conversation { padding-bottom: 24px; }
 .showcase .workspace-header { flex-wrap: wrap; }
 .showcase #showcase-panel-body { display: grid; gap: 8px; }
-.showcase .showcase-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 12px; }
-.showcase .showcase-metric { padding: 12px 14px; border: 2px solid var(--ink); background: var(--white); display: grid; gap: 4px; }
-.showcase .showcase-metric span { font-size: 12px; color: var(--muted); }
-.showcase .showcase-metric strong { font-size: 20px; line-height: 1.2; }
+.showcase #secondary-page { min-height: 0; }
+.showcase #secondary-content { flex: 1; min-height: 0; overflow: auto; }
+.showcase .observability { padding: 0; max-width: none; }
+.showcase .overview-stats { grid-template-columns: repeat(2, 1fr); }
+.showcase .observability-note {
+  margin: 0;
+  padding: 10px 14px;
+  border: 2px solid var(--ink);
+  background: var(--white);
+  color: var(--muted);
+  font-size: 13px;
+}
+.showcase .run-trace-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.showcase .run-jump-link { white-space: nowrap; }
 .showcase .showcase-secondary-stack { display: grid; gap: 12px; }
 .showcase .showcase-secondary-stack .workspace-card { margin-top: 0; }
 #showcase-dialog { max-height: calc(100dvh - 32px); overflow: auto; }

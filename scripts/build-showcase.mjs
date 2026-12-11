@@ -34,11 +34,20 @@ await build({
   minify: true,
 });
 
+await build({
+  absWorkingDir: fileURLToPath(root),
+  entryPoints: ["web/observability.css"],
+  outfile: fileURLToPath(new URL("observability.css", assets)),
+  bundle: false,
+  minify: true,
+});
+
 const shortHash = async (url) =>
   createHash("sha256").update(await readFile(url)).digest("hex").slice(0, 8);
 
-const [workbenchHash, stylesHash, replayHash] = await Promise.all([
+const [workbenchHash, obsHash, stylesHash, replayHash] = await Promise.all([
   shortHash(new URL("workbench.css", assets)),
+  shortHash(new URL("observability.css", assets)),
   shortHash(new URL("styles.css", showcase)),
   shortHash(new URL("replay.js", assets)),
 ]);
@@ -47,6 +56,7 @@ const indexUrl = new URL("index.html", showcase);
 let html = await readFile(indexUrl, "utf8");
 for (const [pattern, replacement] of [
   [/(\.\/assets\/workbench\.css)(?:\?v=[\w-]+)?/, `$1?v=${workbenchHash}`],
+  [/(\.\/assets\/observability\.css)(?:\?v=[\w-]+)?/, `$1?v=${obsHash}`],
   [/(\.\/styles\.css)(?:\?v=[\w-]+)?/, `$1?v=${stylesHash}`],
   [/(\.\/assets\/replay\.js)(?:\?v=[\w-]+)?/, `$1?v=${replayHash}`],
 ]) {
@@ -54,4 +64,3 @@ for (const [pattern, replacement] of [
   html = html.replace(pattern, replacement);
 }
 await writeFile(indexUrl, html, "utf8");
-
