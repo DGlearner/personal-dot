@@ -92,25 +92,37 @@ export class ResumeOcr {
     return pending;
   }
 
-  async run<T>(work: (recognize: (image: Buffer) => Promise<string>) => Promise<T>): Promise<T> {
+  async run<T>(work: (recognize: (image: Buffer) => Promise<string>) => Promise<T>, signal?: AbortSignal): Promise<T> {
     if (this.closed || this.active) throw new Error("OCR_BUSY");
+    signal?.throwIfAborted();
     clearTimeout(this.idle);
     let queue: Promise<unknown> = Promise.resolve();
     const job = Promise.resolve().then(async () => {
       await this.disposal;
+      signal?.throwIfAborted();
       return work((image) => {
         const next = queue.then(async () => {
+          signal?.throwIfAborted();
           const worker = await this.ensureWorker();
+          signal?.throwIfAborted();
           let timer: ReturnType<typeof setTimeout> | undefined;
+          let onAbort: (() => void) | undefined;
           const failure = new Promise<never>((_resolve, reject) => {
             this.workerFailure = reject;
             timer = setTimeout(() => reject(new Error("OCR_TIMEOUT")), this.jobTimeoutMs).unref();
+            if (signal) {
+              onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new Error("CLIENT_CLOSED"));
+              if (signal.aborted) onAbort();
+              else signal.addEventListener("abort", onAbort, { once: true });
+            }
           });
           try {
             const recognized = await Promise.race([worker.recognize(image), failure]);
+            signal?.throwIfAborted();
             return recognized.data.text;
           } finally {
             clearTimeout(timer);
+            if (onAbort) signal?.removeEventListener("abort", onAbort);
             this.workerFailure = undefined;
           }
         });

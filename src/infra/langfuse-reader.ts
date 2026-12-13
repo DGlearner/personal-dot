@@ -153,10 +153,17 @@ export class LangfuseReader {
       if (seenCursors.has(cursor)) break;
       seenCursors.add(cursor);
     }
-    const observations = [...byId.values()];
-    if (!observations.some((item) =>
-      (item.isRootObservation ?? !item.parentObservationId) && rootName.test(item.name ?? "")))
-      throw new Error("NOT_FOUND");
+    const hasRoot = (items: Observation[]) =>
+      items.some((item) => (item.isRootObservation ?? !item.parentObservationId) && rootName.test(item.name ?? ""));
+    let observations = [...byId.values()];
+    if (cursor && !hasRoot(observations)) {
+      const rootPage = await this.page({ traceId, isRootObservation: "true", limit: "10" }, undefined, deadline);
+      for (const item of rootPage.data) {
+        if (item.traceId === traceId && !byId.has(item.id)) byId.set(item.id, item);
+      }
+      observations = [...byId.values()];
+    }
+    if (!hasRoot(observations)) throw new Error("NOT_FOUND");
     return { observations: observations.map(summary), truncated: !!cursor };
   }
 
@@ -200,17 +207,25 @@ export class LangfuseReader {
       const filter = JSON.stringify([
         { column: "traceId", type: "stringOptions", operator: "any of", value: [...batch] },
       ]);
-      const scan = await this.scan({ filter }, {
-        pages: childLimits.pages - childPages, rows: childLimits.rows - children.size,
-      }, deadline, (item) => {
-        if (!item.traceId || !batch.has(item.traceId) || rootIDs.has(item.id)) return false;
-        const key = item.traceId + ":" + item.id;
-        if (children.has(key)) return false;
-        children.set(key, item);
-        return true;
-      });
-      childPages += scan.pages;
-      childrenTruncated ||= scan.truncated;
+      try {
+        const scan = await this.scan({ filter }, {
+          pages: childLimits.pages - childPages, rows: childLimits.rows - children.size,
+        }, deadline, (item) => {
+          if (!item.traceId || !batch.has(item.traceId) || rootIDs.has(item.id)) return false;
+          const key = item.traceId + ":" + item.id;
+          if (children.has(key)) return false;
+          children.set(key, item);
+          return true;
+        });
+        childPages += scan.pages;
+        childrenTruncated ||= scan.truncated;
+      } catch (error) {
+        if (deadline.aborted && !(error instanceof LangfuseRateLimit)) {
+          childrenTruncated = true;
+          break;
+        }
+        throw error;
+      }
     }
     const runs = [...roots.values()].map(summary).sort((a, b) => Date.parse(b.startTime) - Date.parse(a.startTime));
     return {

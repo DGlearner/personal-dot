@@ -34,6 +34,7 @@ export class Store {
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS timeline_task_seq ON timeline(task,seq);
       CREATE INDEX IF NOT EXISTS timeline_task_type_seq ON timeline(task, json_extract(data, '$.type'), seq);
+      CREATE INDEX IF NOT EXISTS timeline_task_run_seq ON timeline(task, json_extract(data, '$.runID'), seq);
       CREATE INDEX IF NOT EXISTS operation_unknown_resource ON records(json_extract(data, '$.resource'))
         WHERE kind='operation' AND json_extract(data, '$.state')='unknown';
       CREATE INDEX IF NOT EXISTS operation_done_at ON records(json_extract(data, '$.doneAt'))
@@ -446,6 +447,29 @@ export class Store {
 
   removeOperation(id: string) {
     this.db.prepare("DELETE FROM records WHERE kind='operation' AND id=?").run(id);
+  }
+
+  pruneRunDeltas(taskID: string, runID: string) {
+    return Number(this.db.prepare(
+      "DELETE FROM timeline WHERE task = ? AND json_extract(data, '$.runID') = ? AND json_extract(data, '$.type') = 'text_delta'",
+    ).run(taskID, runID).changes);
+  }
+
+  pruneCompletedDeltas(limit = 2000) {
+    return Number(this.db.prepare(`
+      DELETE FROM timeline WHERE seq IN (
+        SELECT delta.seq FROM timeline AS delta
+        WHERE json_extract(delta.data, '$.type') = 'text_delta'
+          AND json_type(delta.data, '$.runID') = 'text'
+          AND EXISTS (
+            SELECT 1 FROM timeline AS stopped
+            WHERE stopped.task = delta.task
+              AND json_extract(stopped.data, '$.runID') = json_extract(delta.data, '$.runID')
+              AND json_extract(stopped.data, '$.type') = 'run_stopped'
+          )
+        LIMIT ?
+      )
+    `).run(limit).changes);
   }
 
   close() {

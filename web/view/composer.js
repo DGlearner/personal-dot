@@ -44,6 +44,9 @@ export function openResumePdf() {
           PDF_NO_TEXT: "这份 PDF 没有可提取的文字。勾选「使用中文 OCR」后再试。",
           PDF_PAGE_LIMIT: "请选择 10 页以内的 PDF。",
           INVALID_PDF: "请选择有效的 PDF。",
+          PDF_BUSY: "当前正在处理其他 PDF，请稍后重试。",
+          OCR_BUSY: "当前正在执行 OCR 识别，请稍后重试。",
+          OCR_TIMEOUT: "PDF OCR 识别超时，请减少页数或稍后重试。",
         };
         throw new Error(errors[result?.error] ?? "PDF 识别失败，请检查文件后重试。");
       }

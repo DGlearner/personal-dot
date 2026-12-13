@@ -75,8 +75,9 @@ export function githubRepository(input: string) {
 export class GitWorkspace {
   constructor(readonly runtimeRoot = resolve(".runtime")) {}
 
-  private gitArgs(args: string[], publicFetch?: { proxy?: string }) {
+  private gitArgs(args: string[], publicFetch?: { proxy?: string }, extraConfig: string[] = []) {
     return [
+      "--no-pager",
       "-c",
       "core.hooksPath=" + resolve(this.runtimeRoot, "disabled-hooks"),
       "-c",
@@ -85,6 +86,9 @@ export class GitWorkspace {
       "diff.external=",
       "-c",
       "core.sshCommand=false",
+      "-c",
+      "core.gitProxy=",
+      ...extraConfig,
       ...(publicFetch ? ["-c", "credential.helper=", "-c", "core.askPass=",
         "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always"] : []),
       ...(publicFetch?.proxy ? ["-c", "http.proxy=" + publicFetch.proxy] : []),
@@ -92,15 +96,16 @@ export class GitWorkspace {
     ];
   }
 
-  private gitEnv(publicFetch?: { proxy?: string }) {
+  private gitEnv(allowGlobalConfig = false) {
     const env = Object.fromEntries(
       Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)),
     );
     return {
       ...env,
+      GIT_PAGER: "cat",
       GIT_TERMINAL_PROMPT: "0",
       GIT_NO_LAZY_FETCH: "1",
-      ...(publicFetch ? {
+      ...(!allowGlobalConfig ? {
         GIT_CONFIG_NOSYSTEM: "1",
         GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
       } : {}),
@@ -113,13 +118,14 @@ export class GitWorkspace {
     signal?: AbortSignal,
     publicFetch?: { proxy?: string },
     timeoutMs = 15_000,
+    options?: { allowGlobalConfig?: boolean; extraConfig?: string[] },
   ): Promise<string> {
     const { stdout } = await exec(
       "git",
-      this.gitArgs(args, publicFetch),
+      this.gitArgs(args, publicFetch, options?.extraConfig),
       {
         cwd,
-        env: this.gitEnv(publicFetch),
+        env: this.gitEnv(options?.allowGlobalConfig),
         windowsHide: true,
         maxBuffer: 2 * 1024 * 1024,
         timeout: timeoutMs,
@@ -129,13 +135,27 @@ export class GitWorkspace {
     return stdout;
   }
 
+  private async neutralizeLocalDrivers(cwd: string, signal?: AbortSignal): Promise<string[]> {
+    const output = await this.git(
+      cwd,
+      ["config", "--local", "--name-only", "--get-regexp", "^(filter\\..*\\.(clean|smudge|process)|diff\\..*\\.(command|textconv))$"],
+      signal,
+    ).catch(() => "");
+    const keys = [...new Set(output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))];
+    return keys.flatMap((key) => ["-c", key + "="]);
+  }
+
   async fetchGitHub(remote: NonNullable<ReturnType<typeof githubRepository>>) {
     const directory = resolve(this.runtimeRoot, "github");
     await mkdir(directory, { recursive: true });
     const path = await mkdtemp(resolve(directory, "snapshot-"));
     try {
-      const configuredProxy = await this.git(path, ["config", "--global", "--get", "http.proxy"]).catch(() => "");
-      const proxyURL = URL.parse(configuredProxy.trim());
+      const httpsProxy = await this.git(path, ["config", "--global", "--get", "https.proxy"], undefined, undefined, 15_000, { allowGlobalConfig: true }).catch(() => "");
+      const httpProxy = httpsProxy.trim()
+        ? ""
+        : await this.git(path, ["config", "--global", "--get", "http.proxy"], undefined, undefined, 15_000, { allowGlobalConfig: true }).catch(() => "");
+      const configuredProxy = (httpsProxy || httpProxy).trim();
+      const proxyURL = URL.parse(configuredProxy);
       const proxy = proxyURL && ["http:", "https:"].includes(proxyURL.protocol) &&
         ["127.0.0.1", "localhost", "[::1]"].includes(proxyURL.hostname) &&
         !proxyURL.username && !proxyURL.password && !proxyURL.search && !proxyURL.hash
@@ -181,9 +201,10 @@ export class GitWorkspace {
     const branch = (
       await this.git(repository.path, ["branch", "--show-current"])
     ).trim();
+    const extraConfig = await this.neutralizeLocalDrivers(repository.path);
     return {
       branch: branch || "detached",
-      dirty: !!(await this.git(repository.path, ["status", "--porcelain"])),
+      dirty: !!(await this.git(repository.path, ["--no-optional-locks", "status", "--porcelain"], undefined, undefined, 15_000, { extraConfig })),
     };
   }
 
@@ -379,8 +400,9 @@ export class GitWorkspace {
       throw error;
     });
     if (!exists) return;
+    const extraConfig = await this.neutralizeLocalDrivers(path);
     if (await this.resolveCommit({ path }, "HEAD") !== task.commitSha ||
-        (await this.git(path, ["status", "--porcelain", "--untracked-files=all", "--ignored"])).trim())
+        (await this.git(path, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=all", "--ignored"], undefined, undefined, 15_000, { extraConfig })).trim())
       throw new Error("WORKTREE_DIRTY");
     await this.git(repository.path, ["worktree", "remove", "--", path]);
   }
@@ -395,9 +417,10 @@ export class GitWorkspace {
 
   async currentChanges(path: string, sha: string) {
     assertSha(sha);
+    const extraConfig = await this.neutralizeLocalDrivers(path);
     const names = await Promise.all([
-      this.git(path, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", sha, "--"]),
-      this.git(path, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", sha, "--"]),
+      this.git(path, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", sha, "--"], undefined, undefined, 15_000, { extraConfig }),
+      this.git(path, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", sha, "--"], undefined, undefined, 15_000, { extraConfig }),
     ]);
     return [...new Set(names.flatMap((value) => value.split("\0").filter(Boolean)))];
   }
@@ -556,6 +579,7 @@ export class GitWorkspace {
     const root = await this.assertHead(task);
     const paths = task.workspaceMode === "current" ? [...(task.editedPaths ?? [])].sort() : [];
     if (task.workspaceMode === "current" && !paths.length) return "";
+    const extraConfig = await this.neutralizeLocalDrivers(root);
     return this.git(root, [
       "--literal-pathspecs",
       "diff",
@@ -566,6 +590,6 @@ export class GitWorkspace {
       task.baseCommitSha!,
       "--",
       ...paths,
-    ]);
+    ], undefined, undefined, 15_000, { extraConfig });
   }
 }

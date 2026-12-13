@@ -92,9 +92,9 @@ export function createApp(options: {
         ? 403
         : code === "NOT_FOUND" || code === "FILE_NOT_FOUND"
           ? 404
-          : code === "PDF_CLEANUP_TIMEOUT"
+          : code === "PDF_CLEANUP_TIMEOUT" || code === "OCR_TIMEOUT"
             ? 504
-            : code === "STREAM_LIMIT_REACHED" || code === "PDF_BUSY"
+            : code === "STREAM_LIMIT_REACHED" || code === "PDF_BUSY" || code === "OCR_BUSY"
               ? 503
               : /CONFLICT|UNKNOWN|RESOLVED|STALE|NOT_STARTABLE|NOT_READY|BUSY/.test(code)
                 ? 409
@@ -122,10 +122,12 @@ export function createApp(options: {
       store.recover();
       store.pruneOperations();
       store.pruneGroupTurns();
+      store.pruneCompletedDeltas();
       operationCleanup = setInterval(() => {
         try {
           store.pruneOperations();
           store.pruneGroupTurns();
+          store.pruneCompletedDeltas();
         } catch (error) {
           console.warn("OPERATION_CLEANUP_FAILED", error);
         }

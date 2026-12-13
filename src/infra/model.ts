@@ -12,7 +12,10 @@ import type { StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { RunUsage, Task } from "../types.js";
 import type { Usage } from "@earendil-works/pi-ai";
 import { calculateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { isDeepSeekModel } from "./deepseek-pricing.js";
 import { deepSeekUsage, withDeepSeekUsage } from "./deepseek-usage.js";
+
+export { isDeepSeekModel };
 
 export type PiModel = {
   model: Model<Api>;
@@ -43,8 +46,7 @@ export function recordModelUsage(usage: RunUsage, reported: Usage) {
 }
 
 export function directConversationOptions(model: PiModel["model"]) {
-  if (model.api !== "openai-completions" ||
-      URL.parse(model.baseUrl)?.origin !== "https://api.deepseek.com") return {};
+  if (model.api !== "openai-completions" || !isDeepSeekModel(model)) return {};
   return {
     onPayload(payload: unknown) {
       if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
@@ -169,12 +171,13 @@ function makeModel(
   modelID: string,
   baseUrl: string,
   contextWindow = 32_768,
+  provider = "personal-dot",
 ): Model<"openai-completions"> {
   return {
     id: modelID,
     name: modelID,
     api: "openai-completions",
-    provider: "personal-dot",
+    provider,
     baseUrl,
     reasoning: false,
     input: ["text"],
@@ -219,8 +222,12 @@ export function configuredModel(env = process.env): PiModel | undefined {
     )
   )
     throw new Error("MODEL_URL_INVALID");
+  const rawFlavor = env.PERSONAL_DOT_PROVIDER_FLAVOR?.trim().toLowerCase() || "";
+  if (rawFlavor !== "" && rawFlavor !== "deepseek")
+    throw new Error("MODEL_PROVIDER_FLAVOR_INVALID");
+  const isDeepSeek = rawFlavor === "deepseek" || url.origin === "https://api.deepseek.com";
   const baseModel = {
-    ...makeModel(modelID, url.href.replace(/\/+$/, ""), contextWindow),
+    ...makeModel(modelID, url.href.replace(/\/+$/, ""), contextWindow, isDeepSeek ? "deepseek" : "personal-dot"),
     reasoning: thinkingLevel !== "off",
   };
   const streamFn: StreamFn = (_model, context, options) => {
@@ -237,7 +244,7 @@ export function configuredModel(env = process.env): PiModel | undefined {
   return {
     model: { ...baseModel, api },
     thinkingLevel,
-    streamFn: url.origin === "https://api.deepseek.com" ? withDeepSeekUsage(streamFn) : streamFn,
+    streamFn: isDeepSeek ? withDeepSeekUsage(streamFn) : streamFn,
   };
 }
 

@@ -20,7 +20,7 @@ export function registerAssistantRoutes(
   tracing?: RunTracing,
 ) {
   const models = availableModels(model, dotModels);
-  app.post("/api/groups/:id/route", async (request) => {
+  app.post("/api/groups/:id/route", async (request, reply) => {
     const { message, taskID } = input(request, object({ message: string(16000), taskID: Type.Optional(string(64)) }));
     const group = store.require<ChatGroup>("chat_group", param(request));
     const task = taskID ? store.require<Task>("task", taskID) : undefined;
@@ -44,9 +44,11 @@ export function registerAssistantRoutes(
     } : undefined;
     const route = async (item: Operation) => {
       const controller = new AbortController();
-      const abort = () => controller.abort(new Error("CLIENT_CLOSED"));
-      if (request.raw.destroyed) abort();
-      else request.raw.on("close", abort);
+      const abort = () => {
+        if (!reply.raw.writableEnded) controller.abort(new Error("CLIENT_CLOSED"));
+      };
+      if (reply.raw.destroyed && !reply.raw.writableEnded) abort();
+      else reply.raw.on("close", abort);
       try {
         const turnID = id();
         const decide = (provider?: PiModel) => routeGroupMessage(message, members, current, provider, controller.signal);
@@ -57,7 +59,7 @@ export function registerAssistantRoutes(
           return response;
         });
       } finally {
-        request.raw.off("close", abort);
+        reply.raw.off("close", abort);
       }
     };
     return operation(request, undefined, "retryable", route);

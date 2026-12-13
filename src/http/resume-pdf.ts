@@ -60,7 +60,8 @@ function openPdf(pdf: Buffer) {
   });
 }
 
-async function extractText(pdf: Buffer, recognize?: (image: Buffer) => Promise<string>): Promise<string> {
+async function extractText(pdf: Buffer, recognize?: (image: Buffer) => Promise<string>, signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted();
   const loading = openPdf(pdf);
   try {
     const document = await loading.promise.catch(() => { throw new Error("PDF_READ_FAILED"); });
@@ -68,6 +69,7 @@ async function extractText(pdf: Buffer, recognize?: (image: Buffer) => Promise<s
     const pages: string[] = [];
     let bytes = 0;
     for (let number = 1; number <= document.numPages; number++) {
+      signal?.throwIfAborted();
       const page = await document.getPage(number);
       try {
         let text = "";
@@ -131,8 +133,8 @@ function structureResume(text: string) {
   }));
 }
 
-async function readResume(pdf: Buffer, ocr?: ResumeOcr) {
-  const text = ocr ? await ocr.run((recognize) => extractText(pdf, recognize)) : await extractText(pdf);
+async function readResume(pdf: Buffer, ocr?: ResumeOcr, signal?: AbortSignal) {
+  const text = ocr ? await ocr.run((recognize) => extractText(pdf, recognize, signal), signal) : await extractText(pdf, undefined, signal);
   if (!/[\p{L}\p{N}]/u.test(text)) throw new Error("PDF_NO_TEXT");
   return text;
 }
@@ -153,12 +155,14 @@ export async function registerResumePdfRoutes(app: FastifyInstance, {
       activePdfRequests--;
     }
   };
-  const requestAbortSignal = (request: { raw: { destroyed?: boolean; on: (event: string, fn: () => void) => unknown; off: (event: string, fn: () => void) => unknown } }) => {
+  const requestAbortSignal = (reply: { raw: { destroyed?: boolean; writableEnded?: boolean; on: (event: string, fn: () => void) => unknown; off: (event: string, fn: () => void) => unknown } }) => {
     const controller = new AbortController();
-    const abort = () => controller.abort(new Error("CLIENT_CLOSED"));
-    if (request.raw.destroyed) abort();
-    else request.raw.on("close", abort);
-    return { signal: controller.signal, cleanup: () => request.raw.off("close", abort) };
+    const abort = () => {
+      if (!reply.raw.writableEnded) controller.abort(new Error("CLIENT_CLOSED"));
+    };
+    if (reply.raw.destroyed && !reply.raw.writableEnded) abort();
+    else reply.raw.on("close", abort);
+    return { signal: controller.signal, cleanup: () => reply.raw.off("close", abort) };
   };
   app.addHook("onClose", () => ocr.close());
   app.addContentTypeParser("application/pdf", { parseAs: "buffer", bodyLimit: PDF_LIMIT },
@@ -203,10 +207,10 @@ export async function registerResumePdfRoutes(app: FastifyInstance, {
   app.post<{ Body: Buffer; Querystring: { ocr?: string } }>("/api/resume/pdf", { bodyLimit: PDF_LIMIT }, async (request, reply) => {
     if (!Buffer.isBuffer(request.body)) throw new Error("INVALID_PDF");
     reply.header("Cache-Control", "no-store");
-    const { signal, cleanup } = requestAbortSignal(request);
+    const { signal, cleanup } = requestAbortSignal(reply);
     try {
       return await runBoundedPdf(async () => {
-        const extracted = structureResume(await readResume(request.body, request.query.ocr === "1" ? ocr : undefined));
+        const extracted = structureResume(await readResume(request.body, request.query.ocr === "1" ? ocr : undefined, signal));
         const contactSection = extracted.find(({ title }) => title === "个人信息");
         const contact = contactSection ? parseResumeContact(contactSection.text) : undefined;
         const sections = extracted.map((section) => section === contactSection && contact
@@ -241,7 +245,7 @@ export async function registerResumePdfRoutes(app: FastifyInstance, {
     const { sections } = input(request, object({ sections: cleanupSections }));
     if (sections.some(({ title }) => title.trim() === "个人信息")) throw new Error("INVALID_INPUT");
     reply.header("Cache-Control", "no-store");
-    const { signal, cleanup } = requestAbortSignal(request);
+    const { signal, cleanup } = requestAbortSignal(reply);
     try {
       return await runBoundedPdf(() => cleanupResume(sections, cleanupUsage(), signal));
     } finally {
@@ -256,15 +260,20 @@ export async function registerResumePdfRoutes(app: FastifyInstance, {
     }));
     const pdf = Buffer.from(pdfBase64, "base64");
     if (pdf.length > PDF_LIMIT || pdf.toString("base64") !== pdfBase64) throw new Error("INVALID_PDF");
-    const saved = await operation(request, undefined, "retryable", async (item) => {
-      await extractText(pdf);
-      return completeOperation(store, item, () => {
-        const entry = { id: id(), title: title.trim(), fileName: fileName.trim(), content: content.trim(), savedAt: now() };
-        files.save(entry.id, pdf);
-        return store.put<ResumePdfMemory>("workspace_resume_pdf", entry);
+    const { signal, cleanup } = requestAbortSignal(reply);
+    try {
+      const saved = await operation(request, undefined, "retryable", async (item) => {
+        await runBoundedPdf(() => extractText(pdf, undefined, signal));
+        return completeOperation(store, item, () => {
+          const entry = { id: id(), title: title.trim(), fileName: fileName.trim(), content: content.trim(), savedAt: now() };
+          files.save(entry.id, pdf);
+          return store.put<ResumePdfMemory>("workspace_resume_pdf", entry);
+        });
       });
-    });
-    return reply.code(201).send(saved);
+      return reply.code(201).send(saved);
+    } finally {
+      cleanup();
+    }
   });
 
   app.post("/api/workspace-memory/resume-pdfs/:id/edit", { bodyLimit: 1024 * 1024 }, async (request) => {

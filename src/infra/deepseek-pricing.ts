@@ -19,13 +19,17 @@ const holidays = [
   ["2026-10-01", "2026-10-07"],
 ];
 
+export function isDeepSeekModel(model: { baseUrl: string; provider?: string }) {
+  return model.provider === "deepseek" || URL.parse(model.baseUrl)?.origin === "https://api.deepseek.com";
+}
+
 export function estimateDeepSeekCost(
-  model: { id: string; baseUrl: string },
+  model: { id: string; baseUrl: string; provider?: string },
   usage: { input: number; output: number; cacheRead: number; cacheWrite: number },
   startedAt: Date,
 ) {
   const rate = rates.get(model.id);
-  if (!rate || URL.parse(model.baseUrl)?.origin !== "https://api.deepseek.com") return;
+  if (!rate || !isDeepSeekModel(model)) return;
   if (!Number.isFinite(startedAt.getTime())) return;
   const { input, output, cacheRead, cacheWrite } = usage;
   const values = [input, output, cacheRead, cacheWrite];

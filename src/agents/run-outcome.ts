@@ -54,6 +54,7 @@ export function saveRunOutcome({
       event("assistant", { text: receipt.conclusion });
     event("run_stopped", { status, reason, receipt, usage, turnID,
       budget: { tokens: budget.tokens, requests: budget.requests, tools: budget.tools }, toolCalls });
+    store.pruneRunDeltas(task.id, run.id);
   });
   tracing?.finish(span, status, reason, {
     model_requests: usage.requests,

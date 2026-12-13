@@ -192,9 +192,11 @@ export class BudgetLedger {
     blockTool?: (name: string) => string | undefined;
   }): { block?: boolean; reason?: string; failure?: string } {
     const { name, args, reservedTool, canSaveAfterBudget, currentFailure, pending, blockTool } = params;
-    if (reservedTool && (!currentFailure || canSaveAfterBudget)) {
+    if (!pending && (!currentFailure || canSaveAfterBudget)) {
       const reason = blockTool?.(name);
       if (reason) return { block: true, reason, failure: currentFailure };
+    }
+    if (reservedTool && (!currentFailure || canSaveAfterBudget)) {
       if (this.limits.tools - this.toolCalls <= 1 && name !== reservedTool) {
         return { block: true, reason: "剩余工具额度保留给最终提交。", failure: currentFailure };
       }
@@ -215,8 +217,6 @@ export class BudgetLedger {
     if (failure || pending) {
       return { block: true, reason: failure ?? "USER_REQUIRED", failure };
     }
-    const reason = !reservedTool ? blockTool?.(name) : undefined;
-    if (reason) return { block: true, reason, failure };
     return { failure };
   }
 

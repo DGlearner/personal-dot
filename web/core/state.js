@@ -56,6 +56,9 @@ export const errors = {
   GITHUB_LINK_INVALID: "请输入公开 GitHub 仓库链接或带完整 SHA 的提交链接。",
   GITHUB_FETCH_FAILED: "无法读取 GitHub 仓库。请检查网络，以及仓库和提交是否公开可访问。",
   MODEL_NOT_AVAILABLE: "这个模型已不在服务端配置中，请重新加载页面。",
+  PDF_BUSY: "当前正在处理其他 PDF，请稍后重试。",
+  OCR_BUSY: "当前正在执行 OCR 识别，请稍后重试。",
+  OCR_TIMEOUT: "PDF OCR 识别超时，请减少页数或稍后重试。",
 };
 
 const builtInDots = [
