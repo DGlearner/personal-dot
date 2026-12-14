@@ -1,0 +1,20 @@
+{"query":"之前聊过的星桥回滚开关叫什么？","index_name":"thread","role":"user","expected_sources":["switch"]}
+{"query":"上次说 Redis 缓存过期抖动的比例是多少？","index_name":"thread","role":"user","expected_sources":["jitter"]}
+{"query":"还记得原先写的「夜航清单」归档周期吗？","index_name":"thread","role":"user","expected_sources":["night"]}
+{"query":"前面提到的 shard-17 对应哪个分区？","index_name":"thread","role":"user","expected_sources":["shard17"]}
+{"query":"你之前说的 SHARD-170 对应哪个分区？","index_name":"thread","role":"user","expected_sources":["shard170"]}
+{"query":"Remind me of the previous invoice_sync timeout.","index_name":"thread","role":"user","expected_sources":["invoice"]}
+{"query":"回顾一下之前的蓝鲸队列重试间隔。","index_name":"thread","role":"user","expected_sources":["queue"]}
+{"query":"上面说过的海风任务巡检频率是什么？","index_name":"thread","role":"user","expected_sources":["patrol"]}
+{"query":"之前的夜航清单和星桥回滚开关分别是什么？","index_name":"thread","role":"user","expected_sources":["night","switch"]}
+{"query":"请找回前面提过的服务 17 的项目编号。","index_name":"thread","role":"user","expected_sources":["service17"]}
+{"query":"最开始那份清单中 ORBIT-64 的批次呢？","index_name":"overflow","role":"user","expected_sources":["origin"]}
+{"query":"我之前给出的水杉网关限流阈值是多少？","index_name":"overflow","role":"user","expected_sources":["gateway"]}
+{"query":"星桥回滚开关一般怎么设计？","index_name":"thread","role":"user","expected_sources":[]}
+{"query":"之前说的那个呢？","index_name":"thread","role":"user","expected_sources":[]}
+{"query":"前面有没有提过不存在的 shard-19 分区？","index_name":"thread","role":"user","expected_sources":[]}
+{"query":"重新解释一下 Redis 缓存过期抖动。","index_name":"thread","role":"user","expected_sources":[]}
+{"query":"不要引用之前的星桥回滚开关，直接解释原理。","index_name":"thread","role":"user","expected_sources":[]}
+{"query":"之前的南山网关限流阈值是多少？","index_name":"overflow","role":"user","expected_sources":[]}
+{"query":"上文的星桥数据库迁移日期是什么？","index_name":"thread","role":"user","expected_sources":[]}
+{"query":"之前讨论的前端配色主题是什么？","index_name":"thread","role":"user","expected_sources":[]}
