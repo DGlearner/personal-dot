@@ -2,3 +2,4 @@
 /scripts/showcase-*.mjs text eol=lf
 /showcase/*.html text eol=lf
 /showcase/*.css text eol=lf
+/docs/code-map/context/vendor/mermaid.min.js -text -diff linguist-vendored

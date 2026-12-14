@@ -1,0 +1,67 @@
+{
+  "success": true,
+  "input": "personal-dot-context-20261214.html",
+  "tabs": [
+    "over",
+    "seq",
+    "flow"
+  ],
+  "viewport": {
+    "width": 1920,
+    "height": 1200
+  },
+  "checks": [
+    "mermaid-real-render",
+    "welcome-dismissed",
+    "panels-populated",
+    "tab-switching",
+    "three-panel-linkage",
+    "scroll-follow-redraw",
+    "doc-filter",
+    "tree-search",
+    "tour-walk",
+    "offline-and-no-errors",
+    "svg-export"
+  ],
+  "files": [
+    "personal-dot-context-20261214-联动预览.png",
+    "personal-dot-context-20261214-over.svg",
+    "personal-dot-context-20261214-seq.svg",
+    "personal-dot-context-20261214-flow.svg",
+    "personal-dot-context-20261214-全景.png"
+  ],
+  "svgSizes": [
+    {
+      "tab": "over",
+      "w": 1062,
+      "h": 171
+    },
+    {
+      "tab": "seq",
+      "w": 0,
+      "h": 0
+    },
+    {
+      "tab": "flow",
+      "w": 0,
+      "h": 0
+    }
+  ],
+  "counts": {
+    "tree": 14,
+    "docs": 11,
+    "rail": 8
+  },
+  "linkage": {
+    "node": true,
+    "wires": 2,
+    "doc": true
+  },
+  "scrollFollow": {
+    "docs": true,
+    "tree": "dispatch-ok"
+  },
+  "tourStops": 8,
+  "externalRequests": [],
+  "runtimeErrors": []
+}

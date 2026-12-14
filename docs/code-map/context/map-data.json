@@ -1,0 +1,295 @@
+{
+  "meta": {
+    "title": "personal-dot · Context 全链路",
+    "h1": "Context 全链路与本轮优化",
+    "subtitle": "personal-dot <b>master · ab6a9e7</b> → 当前工作区（含未提交改动） · 2026-12-14",
+    "stats": [
+      {
+        "num": "55.42%",
+        "lbl": "四次追问原命中率"
+      },
+      {
+        "num": "87.65%",
+        "lbl": "四次追问新命中率"
+      }
+    ],
+    "project": "personal-dot",
+    "docCap": "源码路径与回归证据",
+    "slug": "personal-dot-context-20261214",
+    "welcomeSub": "在一张图里查看消息如何进入模型，以及优化发生在哪里。",
+    "welcomeItems": [
+      {
+        "icon": "🧭",
+        "html": "用顶部导览沿一次 Run 追踪 context。"
+      },
+      {
+        "icon": "🔎",
+        "html": "点击节点查看代码位置和测试证据。"
+      }
+    ]
+  },
+  "tabs": [
+    "over",
+    "seq",
+    "flow"
+  ],
+  "over": "flowchart LR\nsubgraph inputSide[\"历史和当前输入\"]\nA[\"HTTP /runs\"] --> B[\"restoreConversation\"]\nC[\"draftChoices\"] --> D[\"plainConversation\"]\nB --> D\nend\nsubgraph requestSide[\"每次模型请求\"]\nE[\"prepareRequestContext\"] --> F[\"compactContext\"]\nF --> G[\"BudgetLedger\"] --> H[\"provider.streamFn\"]\nend\nsubgraph checksSide[\"生产输入和验证\"]\nI[\"list_repo_files\"] --> E\nJ[\"🆕 context-cache 评测\"]\nK[\"🆕 context 回归测试\"]\nend\nD --> E\nH -. \"需要工具时\" .-> I\nH -. \"缓存用量\" .-> J\nF -. \"边界行为\" .-> K\nG -. \"停止条件\" .-> K\nclass A oldc\nclass B,C,D,E,F,G,I warnc\nclass H extc\nclass J,K newc\nclassDef newc fill:#e6f6ec,stroke:#17a45f,stroke-width:2px,color:#0b5c3a\nclassDef oldc fill:#f1f3f6,stroke:#9aa3af,stroke-width:1.2px,stroke-dasharray:5 3\nclassDef extc fill:#eaf1fe,stroke:#3574f0\nclassDef warnc fill:#fff4e0,stroke:#e6a23c\nclassDef errc fill:#fdecec,stroke:#e5484d",
+  "seq": "sequenceDiagram\nautonumber\nparticipant A as HTTP /runs\nparticipant B as restoreConversation\nparticipant C as plainConversation\nparticipant D as prepareRequestContext\nparticipant E as BudgetLedger\nparticipant F as provider.streamFn\nA->>B: 按 taskID 读取历史\nB-->>C: Pi 历史消息\nC->>C: 追加当前纯文本或结构化输入\nloop Pi 每次模型请求\nC->>D: 原始消息和阶段提示\nD->>D: compactContext 在窗口压力下压缩\nalt 无法缩进窗口\nD-->>C: CONTEXT_LIMIT\nelse 上下文可发送\nD->>E: 检查实际投影后的估算\nalt 阶段或 Run 预算不足\nE-->>C: BUDGET_EXHAUSTED\nelse 预算通过\nE->>F: 发送模型请求\nF-->>C: 回答或 tool call\nopt 需要查文件\nC->>C: list_repo_files 分页结果进入下轮\nend\nend\nend\nend",
+  "flow": "flowchart TB\nA[\"prepareRequestContext\"] --> B{\"消息加阶段提示超窗口？\"}\nB -- \"否\" --> F[\"BudgetLedger\"]\nB -- \"是\" --> C[\"compactContext：压缩成功工具输出\"]\nC --> D{\"仍超窗口？\"}\nD -- \"否\" --> F\nD -- \"是\" --> E[\"必要时移除完整旧轮次\"]\nE --> G{\"仍超窗口？\"}\nG -- \"是\" --> H[\"CONTEXT_LIMIT\"]\nG -- \"否\" --> F\nF --> I{\"阶段与 Run 预算通过？\"}\nI -- \"否\" --> J[\"BUDGET_EXHAUSTED\"]\nI -- \"是\" --> K[\"provider.streamFn\"]\nclass A,C,E,F warnc\nclass B,D,G,I oldc\nclass H,J errc\nclass K extc\nclassDef newc fill:#e6f6ec,stroke:#17a45f,stroke-width:2px,color:#0b5c3a\nclassDef oldc fill:#f1f3f6,stroke:#9aa3af,stroke-width:1.2px,stroke-dasharray:5 3\nclassDef extc fill:#eaf1fe,stroke:#3574f0\nclassDef warnc fill:#fff4e0,stroke:#e6a23c\nclassDef errc fill:#fdecec,stroke:#e5484d",
+  "tree": [
+    {
+      "t": "pkg",
+      "n": "会话与输入",
+      "children": [
+        {
+          "t": "class",
+          "n": "HTTP /runs",
+          "b": "old",
+          "doc": "http",
+          "kw": [
+            "HTTP /runs"
+          ]
+        },
+        {
+          "t": "class",
+          "n": "restoreConversation",
+          "b": "mod",
+          "doc": "history",
+          "kw": [
+            "restoreConversation"
+          ]
+        },
+        {
+          "t": "class",
+          "n": "draftChoices",
+          "b": "mod",
+          "doc": "review",
+          "kw": [
+            "draftChoices"
+          ]
+        },
+        {
+          "t": "class",
+          "n": "plainConversation",
+          "b": "mod",
+          "doc": "prompt",
+          "kw": [
+            "plainConversation"
+          ]
+        }
+      ]
+    },
+    {
+      "t": "pkg",
+      "n": "模型请求",
+      "children": [
+        {
+          "t": "class",
+          "n": "list_repo_files",
+          "b": "mod",
+          "doc": "repo",
+          "kw": [
+            "list_repo_files"
+          ]
+        },
+        {
+          "t": "class",
+          "n": "prepareRequestContext",
+          "b": "mod",
+          "doc": "projection",
+          "kw": [
+            "prepareRequestContext"
+          ]
+        },
+        {
+          "t": "class",
+          "n": "compactContext",
+          "b": "mod",
+          "doc": "compact",
+          "kw": [
+            "compactContext"
+          ]
+        },
+        {
+          "t": "class",
+          "n": "BudgetLedger",
+          "b": "mod",
+          "doc": "budget",
+          "kw": [
+            "BudgetLedger"
+          ]
+        },
+        {
+          "t": "class",
+          "n": "provider.streamFn",
+          "b": "old",
+          "doc": "provider",
+          "kw": [
+            "provider.streamFn"
+          ]
+        }
+      ]
+    },
+    {
+      "t": "pkg",
+      "n": "评测",
+      "children": [
+        {
+          "t": "class",
+          "n": "context-cache 评测",
+          "b": "new",
+          "doc": "evaluation",
+          "kw": [
+            "context-cache 评测"
+          ]
+        },
+        {
+          "t": "class",
+          "n": "context 回归测试",
+          "b": "new",
+          "doc": "checks",
+          "kw": [
+            "context 回归测试"
+          ]
+        }
+      ]
+    }
+  ],
+  "docs": [
+    {
+      "id": "http",
+      "b": "复用",
+      "t": "HTTP /runs",
+      "f": "src/http/tasks.ts:249",
+      "body": "<ul><li>同一 Task 发起新 Run，当前消息以 answer 进入 Runtime。</li><li>这一轮的用户输入与通过历史恢复的消息在 Runtime 中汇合。</li></ul>"
+    },
+    {
+      "id": "history",
+      "b": "调整",
+      "t": "restoreConversation",
+      "f": "src/agents/session-context.ts:33",
+      "body": "<ul><li>SQLite timeline 按 taskID 查旧 Run，读取开始与结束事件，恢复历史提问与已完成回答。原始 tool transcript 不从这里恢复。</li><li>按 Dot 的消息数和 token 限额取最近历史。长回答挤掉整段对话时，优先保留最近问题，再尽量保留回答。</li></ul>"
+    },
+    {
+      "id": "review",
+      "b": "调整",
+      "t": "draftChoices",
+      "f": "src/agents/interview-review/index.ts:132",
+      "body": "<ul><li>只在涉及草稿或面经的请求中，将最多五条候选放进本轮 promptContext。</li><li>从系统提示中移出可变草稿目录，草稿标题变化时普通追问可以保留前缀。</li></ul>"
+    },
+    {
+      "id": "prompt",
+      "b": "调整",
+      "t": "plainConversation",
+      "f": "src/agents/runtime.ts:567",
+      "body": "<ul><li>系统提示与已恢复历史初始化 Pi Agent，当前问题再追加。获得目标绑定授权的会话笔记和 Dot 数据按需放入结构化输入。</li><li>符合条件的纯对话用原生 UserMessage，首发与恢复历史都采用纯文本字符串，减少前缀格式变化。</li></ul>"
+    },
+    {
+      "id": "repo",
+      "b": "调整",
+      "t": "list_repo_files",
+      "f": "src/agents/zhuma/tools/list-repo-files.ts:6",
+      "body": "<ul><li>同一次 Run 对固定提交复用文件树，先按 prefix 缩小范围。</li><li>按序列化空间与最多 150 个条目分页，通过 nextOffset 继续，使工具输出进入上下文前就受到约束。</li></ul>"
+    },
+    {
+      "id": "projection",
+      "b": "调整",
+      "t": "prepareRequestContext",
+      "f": "src/agents/session-context.ts:82",
+      "body": "<ul><li>每次发给模型前只构建一份请求上下文。按模型窗口计算输入上限，并在估算时计入阶段提示与校准系数。</li><li>阶段提示在末尾附加。Pi 原始消息和当前用户问题保留在内存运行记录里，供后续再次构建请求。</li></ul>"
+    },
+    {
+      "id": "compact",
+      "b": "调整",
+      "t": "compactContext",
+      "f": "src/agents/session-context.ts:104",
+      "body": "<ul><li>有窗口压力时，先压缩成功的工具输出，普通输出优先，证据工具结果后压。工具错误反馈保留原文。</li><li>必要时再移除完整旧轮次。当前问题及本轮工具调用配对保留。超过窗口发出 CONTEXT_LIMIT 后停止。</li></ul>"
+    },
+    {
+      "id": "budget",
+      "b": "调整",
+      "t": "BudgetLedger",
+      "f": "src/agents/budget.ts · resolveBudgetProfile / preflight",
+      "body": "<ul><li>压缩完成后校验 Run 余量、阶段额度和请求数，并从余量分配输出额度。</li><li>超过预算会停止发送并记录 BUDGET_EXHAUSTED。阶段或 Run 的剩余额度不会触发第二次截短。</li><li>工作区的 research 扩容配置已有一条通过的回归用例。DeepSeek 可选费用上限仍有待通过的运行验证，详见测试卡。</li></ul>"
+    },
+    {
+      "id": "provider",
+      "b": "复用",
+      "t": "provider.streamFn",
+      "f": "src/agents/runtime.ts:452",
+      "body": "<ul><li>预算通过后发送系统提示、构建后的消息与工具定义，结果回到 Pi 循环。</li><li>继续查证时，工具输出会进入下一次请求。最终已完成回答进入 timeline，供后续 Run 恢复。</li></ul>"
+    },
+    {
+      "id": "evaluation",
+      "b": "新增",
+      "t": "context-cache 评测",
+      "f": "docs/context-cache-evaluation.md:1",
+      "body": "<ul><li>DeepSeek V4 Flash 的合成短对话对照中，四次追问加权命中率从 55.42% 升至 87.65%，编号查询两组均为 4/4。</li><li>首轮逐字匹配 1/2 → 0/2，初版面试清单重复注入。修正脚本只做过模拟验证，长任务线上缓存收益待测。</li></ul>"
+    },
+    {
+      "id": "checks",
+      "b": "测试",
+      "t": "context 回归测试",
+      "f": "tests/context-governance.test.ts:18",
+      "body": "<ul><li>本轮复跑有 19 项通过，覆盖历史恢复、保留原问题、工具错误保护、JSON 压缩、窗口与阶段预算分离，以及 research 扩容。</li><li>仍有两处验证失败。DeepSeek 费用上限用例仍发出 4 次模型请求，预期为 0。budget-ledger.test.ts 导入的 RunCost 未由 budget.ts 导出，测试文件无法加载。</li></ul>"
+    }
+  ],
+  "tour": [
+    {
+      "tab": "over",
+      "tree": null,
+      "sl": "总览",
+      "title": "历史、当前输入与模型请求",
+      "text": "从左侧用户输入进入。顺着中间请求链看上下文构建、窗口压缩和预算校验。"
+    },
+    {
+      "tab": "over",
+      "tree": "restoreConversation",
+      "sl": "恢复历史",
+      "title": "同一任务恢复已完成对话",
+      "text": "SQLite timeline 提供旧消息，恢复函数按最新轮优先还原为 Pi 消息。"
+    },
+    {
+      "tab": "seq",
+      "tree": "plainConversation",
+      "sl": "当前输入",
+      "title": "统一纯文本表示",
+      "text": "普通追问沿用纯文本表示。面试候选草稿只在当前请求需要时加入。"
+    },
+    {
+      "tab": "over",
+      "tree": "list_repo_files",
+      "sl": "工具输入",
+      "title": "文件列表在源头分页",
+      "text": "筑码限定提交和范围，当前 Run 复用文件树。Pi 把分页后的输出带给下一次请求。"
+    },
+    {
+      "tab": "flow",
+      "tree": "prepareRequestContext",
+      "sl": "窗口压缩",
+      "title": "准备请求上下文",
+      "text": "窗口有压力时，优先压成功的工具输出，再考虑旧轮次。阶段提示有独立空间。"
+    },
+    {
+      "tab": "flow",
+      "tree": "BudgetLedger",
+      "sl": "预算闸门",
+      "title": "用构建后的请求校验额度",
+      "text": "窗口装得下，才检查阶段与 Run 预算。两种失败有各自的停止原因。"
+    },
+    {
+      "tab": "over",
+      "tree": "context-cache 评测",
+      "sl": "缓存验证",
+      "title": "用同口径追问对照",
+      "text": "加权命中率来自短对话。首轮格式退化和样本问题在评测卡中单列。"
+    },
+    {
+      "tab": "over",
+      "tree": null,
+      "sl": "回归证据",
+      "title": "核对现有测试与结论边界",
+      "text": "从验证卡定位测试，结合实际结果区分已经通过的行为与待验证的预算扩展。"
+    }
+  ]
+}
