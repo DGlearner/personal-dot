@@ -1,0 +1,5 @@
+{"query":"星港 Redis 缓存","index_name":"workspace_review","role":"local-user","expected_sources":["star-cache","star-expiry"]}
+{"query":"布隆过滤器 穿透","index_name":"workspace_review","role":"local-user","expected_sources":["star-cache","coral-cache"]}
+{"query":"日志 Kafka 去重","index_name":"workspace_review","role":"local-user","expected_sources":["reef-stream"]}
+{"query":"Redis 热点 缓存","index_name":"workspace_review","role":"local-user","expected_sources":["star-cache","coral-cache","star-expiry","mist-cache"]}
+{"query":"矩阵 光谱 云雀","index_name":"workspace_review","role":"local-user","expected_sources":[]}

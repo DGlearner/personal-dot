@@ -12,6 +12,8 @@
     "build:showcase": "node scripts/build-showcase.mjs",
     "backup": "node scripts/workspace-snapshot.mjs backup",
     "restore": "node scripts/workspace-snapshot.mjs restore",
+    "eval:offline": "node --import tsx scripts/eval/run.ts",
+    "eval:compare": "node --import tsx scripts/eval/compare.ts",
     "start": "node --env-file-if-exists=.env dist/src/server.js",
     "typecheck": "tsc --noEmit",
     "demo:repo": "node --import tsx scripts/demo-repo.ts",
