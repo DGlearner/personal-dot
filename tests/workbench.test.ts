@@ -15,6 +15,31 @@ import { readWorktreeFile } from "../src/agents/zhuma/tools/read-worktree-file.j
 import type { Task } from "../src/types.js";
 import { digest, id } from "../src/utils.js";
 
+test("large fixed-commit directories page by serialized size and never escape the requested scope", async () => {
+  const names = Array.from({ length: 180 }, (_, i) => "src/components/" + "long-folder/".repeat(6) + i + ".ts");
+  const git = new GitWorkspace();
+  let reads = 0;
+  git.listFiles = async () => { reads++; return ["private/file", ...names]; };
+  const list = listRepoFiles(git, { id: "demo", path: ".", name: "demo", defaultRef: "HEAD" }, "a".repeat(40), "src");
+  const seen: string[] = [];
+  for (;;) {
+    const result = await list.execute("list", { offset: seen.length });
+    const part = result.content[0];
+    assert.ok(part?.type === "text");
+    assert.ok(part.text.length <= 2400);
+    const page = JSON.parse(part.text);
+    assert.equal(page.total, names.length);
+    assert.ok(page.files.length > 0);
+    seen.push(...page.files);
+    if (page.nextOffset === null) break;
+    assert.equal(page.nextOffset, seen.length);
+    assert.ok(seen.length < names.length);
+  }
+  assert.deepEqual(seen, names);
+  assert.equal(reads, 1);
+  await assert.rejects(list.execute("outside", { prefix: "private", offset: 0 }), /PATH_FORBIDDEN/);
+});
+
 test("anchored patch preserves a long CRLF file and can retry a bad anchor", async () => {
   await mkdir(resolve(".runtime"), { recursive: true });
   const root = await mkdtemp(resolve(".runtime", "patch-"));
