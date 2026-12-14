@@ -404,6 +404,24 @@ export function bindComposer() {
         }
         if (autoRoute.action === "clarify") {
           acknowledgeAction(routeKey);
+          if (autoRoute.taskChoices?.length) {
+            routingFeedback.replaceChildren(element("span", "你想继续哪项任务？"),
+              ...autoRoute.taskChoices.map(({ taskID, title }) => button(title, async () => {
+                if (generation !== state.generation || readDraft() !== originalPrompt) return;
+                if (state.task?.id !== taskID) await whileSending(() => openTask(taskID));
+                if (state.task?.id !== taskID) return;
+                setComposerText("@" + taskDot(state.task) + " " + originalPrompt);
+                routingFeedback.hidden = true;
+                focusComposer();
+              }, "prompt-suggestion")));
+            routingFeedback.hidden = false;
+            return;
+          }
+          if (autoRoute.draftTitles) {
+            routingFeedback.replaceChildren(element("span", "多个会话有草稿，请在保存指令中注明完整标题，或进入原会话选择：" + autoRoute.draftTitles.join("、")));
+            routingFeedback.hidden = false;
+            return;
+          }
           routingFeedback.replaceChildren(element("span", "你希望哪位 Dot 接手？"), ...groupMembers().map(({ id, name }) =>
             button(name, () => {
               setComposerText("@" + id + " " + originalPrompt);
@@ -427,6 +445,14 @@ export function bindComposer() {
         .match(/https:\/\/github\.com\/[^\s<>，。！？、）》」】]+/gi)
         ?.map((link) => link.replace(/[),.;]+$/, ""))
         .find((link) => /^https:\/\/github\.com\/[\w-]+\/[\w.-]+(?:\/commit\/[a-f\d]{40})?\/?$/i.test(link));
+      if (autoRoute?.taskID && autoRoute.taskID !== state.task?.id) {
+        await whileSending(() => openTask(autoRoute.taskID));
+        if (state.task?.id !== autoRoute.taskID) {
+          acknowledgeAction(routeKey);
+          return;
+        }
+        setComposerText(originalPrompt);
+      }
       const task = state.task && taskDot(state.task) === recipient && autoRoute?.action !== "new_task" ? state.task : null;
       let repositoryID = $("repo").value;
       const ref = $("ref").value.trim() || undefined;

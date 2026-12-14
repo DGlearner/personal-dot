@@ -404,3 +404,33 @@ test("only explicit requests save after a long detour, including legacy prose", 
     }
   } finally { store.close(); }
 });
+
+test("group route binds the original task after owner changes and excludes other groups", async () => {
+  const store = new Store(":memory:");
+  const app = createApp({ store, git: new GitWorkspace() });
+  let n = 0;
+  const post = async (url: string, payload: object) => {
+    const response = await app.inject({ method: "POST", url, payload,
+      headers: { host: "127.0.0.1", "idempotency-key": "review-route-" + ++n } });
+    assert.ok(response.statusCode < 300, response.body);
+    return response.json();
+  };
+  try {
+    const group = await post("/api/groups", { name: "求职", memberIDs: ["resume", "review"] });
+    const other = await post("/api/tasks", { mode: "resume", groupID: group.id, prompt: "简历" });
+    for (const id of ["original", "unrelated"]) {
+      const task = seedReviewTask(store, id);
+      store.saveTask({ ...task, groupID: id === "original" ? group.id : "another" });
+      store.event(id, id, "run_stopped", { status: "completed", receipt: { conclusion: "草稿",
+        review: { summaryTitle: "字节一面", quote: "", practice: "", feedback: "Redis" } } });
+    }
+    for (const message of ["落盘面经", "搜索 Redis 面经"]) {
+      const route = await post("/api/groups/" + group.id + "/route", { message, taskID: other.id });
+      assert.equal(route.action, "continue");
+      assert.equal(route.taskID, "original");
+      assert.equal(store.require<{taskID: string}>("group_turn", route.turnID).taskID, "original");
+    }
+    const bar = await app.inject({ method: "GET", url: "/api/tasks/original/review-drafts", headers: { host: "127.0.0.1" } });
+    assert.deepEqual(bar.json().candidates, [{ id: "original", title: "字节一面", groups: 0 }]);
+  } finally { await app.close(); store.close(); }
+});

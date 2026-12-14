@@ -1,14 +1,40 @@
 import { normalizeContext } from "@earendil-works/pi-ai";
 import { directConversationOptions, type PiModel } from "../infra/model.js";
-import { bareConfirmation, requestsReviewSave, reviewMemoryRequest } from "./interview-review/save-intent.js";
+import { bareConfirmation, requestsReviewSave } from "./interview-review/save-intent.js";
 import { shortenHighlight } from "./resume/revision.js";
 
 export type GroupRoute =
   | { action: "continue" | "new_task"; ownerId: string; respondentIds?: string[] }
-  | { action: "clarify" };
+  | { action: "clarify"; taskChoices?: { taskID: string; title: string }[]; draftTitles?: string[] };
 
 type Member = { id: string; name: string; role: string };
-type ActiveTask = { ownerId: string; status: string; topic: string; recent: string[]; reply?: string; hasPendingReviewDraft?: boolean };
+type ActiveTask = {
+  ownerId: string; status: string; topic: string; recent: string[]; reply?: string;
+  hasPendingReviewDraft?: boolean; latestReviewLookup?: boolean;
+};
+
+export function explicitGroupRoute(text: string, members: Member[], currentOwner?: string): GroupRoute | undefined {
+  if (!/[@＠]/.test(text)) return;
+  const aliases = members.flatMap(({ id, name }) => [name, id].filter(Boolean).flatMap((alias) =>
+    (/dot$/i.test(alias) ? [alias] : [alias, alias + "Dot", alias + " Dot"]).map((value) => ({ id, value: value.toLowerCase() }))))
+    .sort((a, b) => b.value.length - a.value.length);
+  const addressed = new Set<string>();
+  const source = text.trim().toLowerCase();
+  let end = 0;
+  for (const { index } of source.matchAll(/[@＠]/g)) {
+    if (index < end || (index > 0 && /[\w.+-]/.test(source[index - 1]!))) continue;
+    const suffix = source.slice(index + 1);
+    const match = aliases.find(({ value }) => suffix.startsWith(value) && /^(?:[\s，,:：]|$)/.test(suffix.slice(value.length)));
+    if (!match) continue;
+    addressed.add(match.id);
+    end = index + 1 + match.value.length;
+  }
+  const respondentIds = [...addressed];
+  const ownerId = currentOwner && addressed.has(currentOwner) ? currentOwner : respondentIds[0];
+  if (!ownerId) return /^[@＠]/.test(source) ? { action: "clarify" } : undefined;
+  return { action: ownerId === currentOwner ? "continue" : "new_task", ownerId,
+    ...(respondentIds.length > 1 ? { respondentIds } : {}) };
+}
 
 export function isGroupSelfIntroduction(message: string) {
   const trimmed = message.trim();
@@ -36,6 +62,16 @@ const deliverables = [
   ["zhuma", /(?:查|看|核对|核实|分析|定位|梳理).{0,25}(?:源码|代码|调用链|实现(?:方式|逻辑|在哪)|仓库|测试覆盖)|(?:源码|代码|实现|调用链|重试).{0,12}(?:在哪|哪里|怎么实现|如何实现|从哪|有何边界)/i],
 ] as const;
 
+export function isReviewLookupFollowUp(message: string) {
+  const text = message.trim();
+  const prefix = /^再(?:检索|搜索|查找|查|找)(?:一下)?\s*/.exec(text);
+  if (!prefix) return false;
+  const query = text.slice(prefix[0].length).replace(/[。！!]$/, "").trim();
+  return /^[^，,。！？!?\r\n]{1,48}$/.test(query) &&
+    !/怎么|为什么|是什么|原理|区别|如何|源码|代码|实现|仓库|调用链|分别|各自|并行/.test(query) &&
+    !deliverables.some(([id, pattern]) => id !== "review" && pattern.test(text));
+}
+
 export async function routeGroupMessage(
   message: string,
   members: Member[],
@@ -44,6 +80,8 @@ export async function routeGroupMessage(
   upstreamSignal?: AbortSignal,
 ): Promise<GroupRoute> {
   const text = message.trim();
+  const explicit = explicitGroupRoute(text, members, current?.ownerId);
+  if (explicit) return explicit;
   const defaultOwner = members.find(({ id }) => id !== "zhuma") ?? members[0];
   if (members.length && isGroupSelfIntroduction(text)) {
     return { action: "new_task", ownerId: defaultOwner!.id, respondentIds: members.map(({ id }) => id) };
@@ -59,8 +97,11 @@ export async function routeGroupMessage(
   const providesLocation = /^(?:路径[是为：:]?\s*)?(?:[a-z]:[\\/]|\/[^/]|https?:\/\/)/i;
   const separateViews = /分别|各自|并行|各(?:说|给|答|提)|不同角度|从.{1,12}和.{1,12}(?:两个)?角度/.test(text);
   if (current?.ownerId === "review" && !explicitNew &&
-      (requestsReviewSave(text) || (current.hasPendingReviewDraft && (bareConfirmation(text) || reviewMemoryRequest(text)))))
-    return { action: "continue", ownerId: "review" };
+      (requestsReviewSave(text) || (current.hasPendingReviewDraft && bareConfirmation(text)) ||
+        (current.latestReviewLookup && isReviewLookupFollowUp(text))))
+    return { action: "continue", ownerId: current.ownerId };
+  if (bareConfirmation(text) || /^(?:第)?\d+(?:份|个)?[。！!\s]*$/.test(text.normalize("NFKC")))
+    return { action: "clarify" };
   if (current?.ownerId === "resume" && shortenHighlight.test(text))
     return { action: "continue", ownerId: current.ownerId };
   if (requestsVerifiedResume(text) && ids.has("resume"))

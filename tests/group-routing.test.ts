@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
+import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createAssistantMessageEventStream, getCurrentTools, type ToolCall } from "@earendil-works/pi-ai";
 import { routeGroupMessage } from "../src/agents/group-routing.js";
@@ -10,6 +13,12 @@ import { GitWorkspace } from "../src/infra/git.js";
 import { createApp } from "../src/server.js";
 import { demoRepo } from "../scripts/demo-repo.js";
 import type { Task } from "../src/types.js";
+
+async function groupFixtureRepo(t: TestContext) {
+  const directory = await mkdtemp(resolve(tmpdir(), "personal-dot-group-routing-"));
+  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 4 }));
+  return demoRepo(directory);
+}
 
 const members = [
   { id: "resume", name: "简历", role: "撰写简历" },
@@ -114,7 +123,7 @@ test("the automatic group route runs independent Dot replies concurrently in one
   }
 });
 
-test("the group can answer without a model and retains delegated sources when drafting cannot finish", async () => {
+test("the group can answer without a model and retains delegated sources when drafting cannot finish", async (t) => {
   const store = new Store(":memory:");
   const app = createApp({ store, git: new GitWorkspace() });
   let request = 0;
@@ -144,7 +153,7 @@ test("the group can answer without a model and retains delegated sources when dr
     assert.equal((await run("大家好")).receipt?.conclusion, "你好，我在。有什么想聊的？");
     assert.deepEqual(await route("这个帮我看看"), { action: "clarify" });
 
-    const path = demoRepo(".runtime/group-routing-fixtures");
+    const path = await groupFixtureRepo(t);
     store.put("repository", { id: "resume-verified", name: "ExampleService", path, defaultRef: "HEAD" });
     store.put("repository", { id: "resume-missing", name: "UnavailableService", path: path + "-missing", defaultRef: "HEAD" });
     const verified = "核实 ExampleService 项目实现，再写成一条简历经历";
@@ -208,7 +217,7 @@ test("delegation respects the current repository and directory, disallows nestin
   }
 });
 
-test("verified group resume keeps its source through the questionnaire, save, and both shortening requests", async () => {
+test("verified group resume keeps its source through the questionnaire, save, and both shortening requests", async (t) => {
   const store = new Store(":memory:");
   const fixture = fixtureModel({} as Task);
   const contribution = "我实现了配置读取和对应的回归测试";
@@ -292,7 +301,7 @@ test("verified group resume keeps its source through the questionnaire, save, an
     assert.equal(sourceRequest.status, "awaiting_user");
     assert.match(sourceRequest.receipt?.conclusion ?? "", /选择要查证的仓库/);
 
-    const path = demoRepo(".runtime/group-routing-fixtures");
+    const path = await groupFixtureRepo(t);
     store.put("repository", { id: "resume-verified", name: "ExampleService", path, defaultRef: "HEAD" });
     const prompt = "核实 ExampleService 项目实现，再写成一条简历经历";
     const route = async (message: string, taskID?: string) => {
@@ -317,7 +326,7 @@ test("verified group resume keeps its source through the questionnaire, save, an
 
     let previous = drafted.receipt;
     for (const answer of ["第二条短一点", "第二条再短一点"]) {
-      assert.deepEqual(await route(answer, task.id), { action: "continue", ownerId: "resume" });
+      assert.deepEqual(await route(answer, task.id), { action: "continue", ownerId: "resume", taskID: task.id });
       const updated = await run(task.id, { autoClaim: true, answer });
       assert.equal(updated.id, task.id);
       assert.equal(updated.status, "completed", updated.receipt?.conclusion);
