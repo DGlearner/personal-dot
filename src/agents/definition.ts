@@ -27,6 +27,7 @@ export type RunContext = {
     signal: AbortSignal;
     usage: RunUsage;
     contextLimit: number;
+    checkCost?: (plannedInput: number, maxTokens: number, phase: string) => void;
     canRequest: (reserve?: { requests: number; tokens: number }) => boolean;
     tracing?: WorkflowToolTracing;
   }) => Promise<T>, limits?: { requests: number; tokens: number }) => Promise<T>;

@@ -1,6 +1,9 @@
 import { bareConfirmation, requestsReviewSave } from "./save-intent.js";
 import type { RunContext, RunOutcome } from "../definition.js";
 import { budgetProfiles } from "../budget.js";
+import { digest } from "../../utils.js";
+import { continuesTranscript, transcriptSpec } from "./checkpoint.js";
+import type { BreakdownCheckpoint } from "./breakdown.js";
 import type { Receipt, ReviewMemory, TaskStatus } from "../../types.js";
 import { reviewEvidence, interviewSupplement, isInterviewMaterial, newInterviewTranscript, requestsInterviewReview } from "./index.js";
 import { lookupSavedInterviewReviews } from "./lookup-memory.js";
@@ -14,11 +17,23 @@ type ReviewReceipt = Receipt & {
   reviewRevisionChoice?: { instruction: string; candidateIDs: string[] };
 };
 
-export function reviewBreakdown(context: RunContext, source: string, revision?: Parameters<typeof breakDownInterview>[6]) {
-  return context.runWorkflow!("interview.breakdown", ({ provider, signal, usage, contextLimit, tracing, canRequest }) =>
-    breakDownInterview(source, provider, signal, usage, contextLimit,
-      (request, progress) => context.event("model_requested", { request, ...progress }), revision, tracing, canRequest),
-  budgetProfiles.batch.base);
+export function reviewBreakdown(context: RunContext, source: string, revision?: Parameters<typeof breakDownInterview>[6],
+  checkpoint?: BreakdownCheckpoint) {
+  return context.runWorkflow!("interview.breakdown", async ({ provider, signal, usage, contextLimit, tracing, canRequest, checkCost }) => {
+    let costBlocked = false;
+    const result = await breakDownInterview(source, provider, signal, usage, contextLimit,
+      (request, progress, estimatedInput) => {
+        try {
+          checkCost?.(estimatedInput, 2048, progress.phase);
+        } catch (error) {
+          costBlocked = true;
+          throw error;
+        }
+        context.event("model_requested", { request, estimatedInput, ...progress });
+      }, revision, tracing, canRequest, checkpoint);
+    if (costBlocked) result.gaps.push("后续分析的费用无法确认或可能超过本轮费用限额，已保留可用预览。");
+    return result;
+  }, budgetProfiles.batch.base);
 }
 
 export async function prepareReviewWorkflow(context: RunContext): Promise<RunOutcome | undefined> {
@@ -49,6 +64,27 @@ export async function prepareReviewWorkflow(context: RunContext): Promise<RunOut
   const breakdown = (source: string, revision?: Parameters<typeof breakDownInterview>[6]) => reviewBreakdown(context, source, revision);
   if (task.mode === "review" && task.evidenceHandoff)
     return finish("completed", reviewEvidence(task, run.id, answer ?? task.prompt));
+  const progress = context.checkpoints?.open(transcriptSpec);
+  const resume = progress?.interrupted && answer && continuesTranscript(answer) && !selectedDraftRunID;
+  const previous = resume ? progress.load() : undefined;
+  if (resume && (!previous || previous.configuration !== run.configuration || !context.modelAvailable)) {
+    const question = "未找到与当前模型配置匹配的完整转写进度，请重新提供需要整理的转写。";
+    return finish("awaiting_user", { runID: run.id, conclusion: question, citations: [], gaps: [question] }, "USER_REQUIRED");
+  }
+  const processTranscript = async (source: string, draftID: string) => {
+    const sourceDigest = digest(source);
+    const checkpoint: BreakdownCheckpoint | undefined = progress && context.modelAvailable && !task.groupID && !task.collaboration
+      ? { previous, save: part => progress.save({ ...part, source, draftID, sourceDigest, configuration: run.configuration }) }
+      : undefined;
+    const { review, gaps } = await reviewBreakdown(context, source, undefined, checkpoint);
+    signal.throwIfAborted();
+    const confirmation = review.breakdown.groups.length ? " 可以继续贴转写，全部发完后回复「确认」收录。" : "";
+    return finish("completed", { runID: run.id, conclusion: review.feedback + confirmation, citations: [], gaps,
+      review: { ...review, draftID } }, undefined, () => {
+      delete state.reviewStartNew;
+    });
+  };
+  if (previous) return processTranscript(previous.source, previous.draftID);
   const pendingRevision = state.reviewRevisionChoice;
   const revisionReply = answer?.trim();
   if (pendingRevision && /^(?:取消(?:修订|修改)?|不改了)[。！!]*$/.test(revisionReply ?? ""))
@@ -303,12 +339,8 @@ export async function prepareReviewWorkflow(context: RunContext): Promise<RunOut
   }
   const transcript = interviewMaterial ? interviewText : wantsReview ? priorTranscript : undefined;
   if (transcript) {
-    const { review, gaps } = await breakdown(transcript);
-    signal.throwIfAborted();
-    const confirmation = review.breakdown.groups.length ? " 可以继续贴转写，全部发完后回复「确认」收录。" : "";
     const draftID = !interviewMaterial && previousBreakdown ? reviewDraftKey(previousBreakdown) : run.id;
-    return finish("completed", { runID: run.id, conclusion: review.feedback + confirmation, citations: [], gaps,
-      review: { ...review, draftID } });
+    return processTranscript(transcript, draftID);
   }
   if (wantsReview) {
     const question = "请贴上要复盘的面试转写或问答记录，我会按固定模板逐题整理。";

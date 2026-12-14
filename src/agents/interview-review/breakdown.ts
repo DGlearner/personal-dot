@@ -8,6 +8,7 @@ import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { tool } from "../../tools/tool.js";
 import { directConversationOptions, recordModelUsage, type PiModel } from "../../infra/model.js";
+import { estimateContext } from "../session-context.js";
 import type { InterviewQuestionGroup, InterviewReview, InterviewSegment, InterviewUnitType, RunUsage } from "../../types.js";
 import { buildTextDraft } from "./text-structure.js";
 import { formatInterviewReview, withInterviewReviewFormat } from "./format-review.js";
@@ -58,7 +59,7 @@ const assessmentTool = "record_missing_assessments";
 type ReviewProgress =
   | { phase: "extract"; start: number; end: number; retry: boolean }
   | { phase: "assess"; batch: number; total: number };
-type ReportProgress = (request: number, progress: ReviewProgress) => void;
+type ReportProgress = (request: number, progress: ReviewProgress, estimatedInput: number) => void;
 type CanRequest = (reserve?: { requests: number; tokens: number }) => boolean;
 const assessmentParameters = Type.Object({
   assessments: Type.Array(Type.Object({
@@ -70,6 +71,7 @@ const assessmentParameters = Type.Object({
 async function fillMissingAssessments(
   segments: InterviewSegment[], provider: PiModel, signal: AbortSignal,
   usage: RunUsage, contextLimit: number, report: ReportProgress, canRequest: CanRequest, previousQuestion?: InterviewSegment,
+  onBatch?: () => void,
 ) {
   let question = previousQuestion;
   const missing = segments.flatMap((segment, answerIndex) => {
@@ -88,7 +90,9 @@ async function fillMissingAssessments(
         tools: [{ name: assessmentTool, description: "按回答编号填写方向、正确性、理由和待补知识点", parameters: assessmentParameters }],
         messages: [{ role: "user", timestamp: Date.now(), content: JSON.stringify(batch) }],
       });
-      report(++usage.requests, { phase: "assess", batch: offset / batchSize + 1, total: Math.ceil(missing.length / batchSize) });
+      report(usage.requests + 1, { phase: "assess", batch: offset / batchSize + 1, total: Math.ceil(missing.length / batchSize) },
+        estimateContext(context.messages));
+      usage.requests++;
       const { onPayload } = directConversationOptions(provider.model);
       const stream = await provider.streamFn(provider.model, context, {
         maxTokens: 2048, signal,
@@ -117,7 +121,9 @@ async function fillMissingAssessments(
       }
     } catch {
       signal.throwIfAborted();
+      continue;
     }
+    onBatch?.();
   }
 }
 
@@ -233,6 +239,9 @@ function rulePreview(text: string, offset: number): InterviewSegment[] {
   });
 }
 
+export type BreakdownProgress = { offset: number; segments: InterviewSegment[]; gaps: string[] };
+export type BreakdownCheckpoint = { previous?: BreakdownProgress; save: (progress: BreakdownProgress) => void };
+
 export async function breakDownInterview(
   sourceText: string, provider: PiModel | undefined, signal: AbortSignal,
   usage: RunUsage, contextLimit: number, report: ReportProgress,
@@ -241,13 +250,20 @@ export async function breakDownInterview(
   tracing?: import("../definition.js").WorkflowToolTracing,
   canRequest: CanRequest = (reserve) => usage.requests + (reserve?.requests ?? 0) < 16 &&
     usage.totalTokens + (reserve?.tokens ?? 0) < 24_000,
+  checkpoint?: BreakdownCheckpoint,
 ) {
   const maxChunk = Math.min(1500, Math.max(180, Math.floor((contextLimit - 550) / 1.6) - 280));
-  const chunks = makeChunks(sourceText, maxChunk).map((chunk) => ({ ...chunk, retry: false }));
-  const segments: InterviewSegment[] = [];
-  const gaps: string[] = [];
+  const offset = checkpoint?.previous?.offset ?? 0;
+  const chunks = makeChunks(sourceText.slice(offset), maxChunk).map(chunk => ({
+    start: offset + chunk.start, end: offset + chunk.end, retry: false,
+  }));
+  const segments = checkpoint?.previous?.segments ?? [];
+  const gaps = checkpoint?.previous?.gaps ?? [];
+  const save = (offset: number) => checkpoint?.save({ offset, segments, gaps });
   for (const [index, { start, end, retry }] of chunks.entries()) {
     signal.throwIfAborted();
+    // The next unread position is safe even when a failed chunk was split for retry.
+    if (provider) save(start);
     const text = sourceText.slice(start, end);
     if (!text.trim()) continue;
     if (provider && canRequest()) {
@@ -309,7 +325,8 @@ export async function breakDownInterview(
           finishTurn: () => ({ action: "end" }),
           streamFn: (model, context, options) => {
             signal.throwIfAborted();
-            report(++usage.requests, { phase: "extract", start: start + 1, end, retry });
+            report(usage.requests + 1, { phase: "extract", start: start + 1, end, retry }, estimateContext(context.messages));
+            usage.requests++;
             return provider.streamFn(model, context, {
               ...options,
               maxTokens: 2048,
@@ -379,7 +396,9 @@ export async function breakDownInterview(
     }
     segments.push(...rulePreview(text, start));
   }
-  if (provider) await fillMissingAssessments(segments, provider, signal, usage, contextLimit, report, canRequest, revision?.previousQuestion);
+  if (provider) save(sourceText.length);
+  if (provider) await fillMissingAssessments(segments, provider, signal, usage, contextLimit, report, canRequest,
+    revision?.previousQuestion, () => save(sourceText.length));
   if (segments.some(({ kind, analysis, assessment }) => kind === "answer" && analysis && !assessment))
     gaps.push("部分回答已有摘要，正确性点评需补充。");
   const mode = !provider ? "rules" : gaps.length ? "partial" : "model";
