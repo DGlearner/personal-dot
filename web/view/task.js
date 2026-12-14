@@ -78,7 +78,10 @@ function applyTask(task) {
     }
   }
 }
+let draftRequest = 0;
 async function refreshReviewDraftBar(task, generation) {
+  if (generation !== state.generation || task?.id !== state.task?.id) return;
+  const request = ++draftRequest;
   const bar = $("review-draft-bar");
   if (!bar) return;
   if (!task || task.mode !== "review") {
@@ -87,18 +90,18 @@ async function refreshReviewDraftBar(task, generation) {
     return;
   }
   try {
-    const { candidates = [] } = await api("/api/workspace-memory/review");
+    const { candidates: pending } = await api("/api/tasks/" + encodeURIComponent(task.id) + "/review-drafts");
     if (generation !== state.generation || state.task?.id !== task.id) return;
-    const pending = candidates.filter((entry) => entry.taskID === task.id);
+    if (request !== draftRequest) return;
     if (!pending.length) {
       bar.replaceChildren();
       bar.hidden = true;
       return;
     }
-    bar.replaceChildren(...pending.slice(0, 3).map((entry) => {
+    bar.replaceChildren(...pending.map((entry) => {
       const row = element("div", undefined, "review-draft-bar-item");
       const meta = element("div", undefined, "review-draft-bar-meta");
-      const groups = entry.review?.breakdown?.groups?.length;
+      const groups = entry.groups;
       meta.append(
         element("strong", entry.title),
         element("span", groups ? `待落盘 · ${groups} 组问答` : "待落盘草稿"),

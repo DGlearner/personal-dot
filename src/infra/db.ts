@@ -41,6 +41,13 @@ export class Store {
         WHERE kind='operation' AND json_extract(data, '$.state')='done';
       CREATE INDEX IF NOT EXISTS operation_running ON records(id)
         WHERE kind='operation' AND json_extract(data, '$.state')='running';
+      CREATE INDEX IF NOT EXISTS task_group_dot ON records(
+        json_extract(data,'$.groupID'), json_extract(data,'$.dotID')
+      ) WHERE kind='task' AND json_extract(data,'$.groupID') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS saved_review_by_draft ON records(
+        coalesce(json_extract(data,'$.review.draftID'),'task:' || json_extract(data,'$.taskID')),
+        json_extract(data,'$.reviewedAt')
+      ) WHERE kind='workspace_review';
     `);
     if (version === 0) this.db.exec("PRAGMA user_version=1;");
   }
@@ -314,9 +321,9 @@ export class Store {
         AND json_extract(timeline.data, '$.type') = 'run_stopped'
         AND json_extract(timeline.data, '$.data.status') = 'completed'
         AND json_type(timeline.data, '$.data.receipt.review') = 'object'
-        AND (? IS NULL OR timeline.task = ?)
+        ${taskID === undefined ? "" : "AND timeline.task = ?"}
       ORDER BY timeline.seq DESC
-    `).all(taskID ?? null, taskID ?? null);
+    `).all(...(taskID === undefined ? [] : [taskID]));
     return rows.map((row) => {
       const event = JSON.parse(String(row.data)) as {
         taskID: string;
@@ -336,23 +343,24 @@ export class Store {
   }
 
   currentReviewDrafts(taskID?: string): ReviewCandidate[] {
-    const savedAtByDraft = new Map<string, string>();
-    const savedIDs = new Set<string>();
-    for (const saved of this.list<import("../types.js").ReviewMemory>("workspace_review")) {
-      savedIDs.add(saved.id);
-      const key = reviewDraftKey(saved);
-      if (saved.reviewedAt > (savedAtByDraft.get(key) ?? ""))
-        savedAtByDraft.set(key, saved.reviewedAt);
-    }
+    const candidates = this.reviewCandidates(taskID);
+    if (!candidates.length) return [];
+    // Probe the shared draft key even for a continuation saved from another task.
+    // Only read existence flags, never deserialize the saved interview bodies.
+    const excluded = this.db.prepare(`
+      SELECT 1 FROM records WHERE kind IN ('workspace_review','workspace_review_dismissed') AND id=?
+      UNION ALL
+      SELECT 1 FROM records WHERE kind='workspace_review'
+        AND coalesce(json_extract(data,'$.review.draftID'),'task:' || json_extract(data,'$.taskID'))=?
+        AND json_extract(data,'$.reviewedAt')>?
+      LIMIT 1
+    `);
     const seenDrafts = new Set<string>();
-    const dismissedIDs = new Set(this.list<{ id: string }>("workspace_review_dismissed").map(({ id }) => id));
-    return this.reviewCandidates(taskID).filter((candidate) => {
+    return candidates.filter((candidate) => {
       const key = reviewDraftKey(candidate);
       if (seenDrafts.has(key)) return false;
       seenDrafts.add(key);
-      return !savedIDs.has(candidate.id) &&
-        !dismissedIDs.has(candidate.id) &&
-        candidate.reviewedAt >= (savedAtByDraft.get(key) ?? "");
+      return !excluded.get(candidate.id, key, candidate.reviewedAt);
     });
   }
 
@@ -364,7 +372,8 @@ export class Store {
     return rows.map(({ data }) => {
       const event = JSON.parse(String(data)) as { runID: string; createdAt: string; data: { receipt: import("../types.js").Receipt } };
       return { id: event.runID, reviewedAt: event.createdAt, conclusion: event.data.receipt.conclusion,
-        savedReviewID: event.data.receipt.savedReviewID };
+        savedReviewID: event.data.receipt.savedReviewID, structured: !!event.data.receipt.review,
+        lookup: !!event.data.receipt.reviewMemoryReferences?.length };
     });
   }
 

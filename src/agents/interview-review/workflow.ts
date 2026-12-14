@@ -1,4 +1,5 @@
-import { bareConfirmation, requestsReviewSave } from "./save-intent.js";
+import { bareConfirmation, matchReviewSaveTarget, parseReviewSave } from "./save-intent.js";
+import { recoverReviewSaveCandidates } from "./save-target.js";
 import type { RunContext, RunOutcome } from "../definition.js";
 import { budgetProfiles } from "../budget.js";
 import { digest } from "../../utils.js";
@@ -7,7 +8,7 @@ import type { BreakdownCheckpoint } from "./breakdown.js";
 import type { Receipt, ReviewMemory, TaskStatus } from "../../types.js";
 import { reviewEvidence, interviewSupplement, isInterviewMaterial, newInterviewTranscript, requestsInterviewReview } from "./index.js";
 import { lookupSavedInterviewReviews } from "./lookup-memory.js";
-import { collectNamedReviewDraft, confirmedReviewDraft, continueSavedReview, isReviewConfirmation, lastReviewGroupNumber, namedReviewSave, recoverInterviewDraft, reviewContinuationTarget, reviewDraftKey, reviewSaveNeedsTitle, reviewTitleReply, saveReviewMemory, suggestedReviewTitle } from "./memory.js";
+import { continueSavedReview, isReviewConfirmation, lastReviewGroupNumber, namedReviewSave, reviewContinuationTarget, reviewDraftKey, reviewSaveNeedsTitle, reviewTitleReply, saveReviewMemory } from "./memory.js";
 import { appendInterviewReview, breakDownInterview, groupInterviewSegments, interviewRevisionNumber, reviseInterviewSegments } from "./breakdown.js";
 import { savedReviewUpdateCommand, targetsSavedReviewUpdate, updateInterviewMemoryTool, updatePreviewConclusion } from "./tools/update-interview-memory.js";
 
@@ -42,23 +43,21 @@ export async function prepareReviewWorkflow(context: RunContext): Promise<RunOut
   const input = answer ?? task.prompt;
   type Pending = Pick<ReviewReceipt, "reviewSaveTitleFor" | "reviewRevisionChoice" | "reviewStartNew" | "reviewAppendFrom" | "reviewSaveChoice">;
   const persisted = store.get<Pending>("review_pending", task.id);
-  const state: Pending = persisted ?? task.receipt ?? {};
+  const state: Pending = { ...(persisted ?? task.receipt ?? {}) };
   const finish = (status: TaskStatus, receipt: ReviewReceipt, reason?: string, commit?: () => void): RunOutcome => ({
     status, receipt, reason, commit: () => {
       commit?.();
       let next: Pending = { reviewSaveTitleFor: state.reviewSaveTitleFor, reviewSaveChoice: state.reviewSaveChoice,
         reviewStartNew: state.reviewStartNew, reviewAppendFrom: state.reviewAppendFrom, reviewRevisionChoice: state.reviewRevisionChoice };
-      if (receipt.reviewStartNew || newInterviewTranscript(input) !== undefined || /^取消|^不改了|^不补充了/.test(input.trim())) next = {};
-      if (receipt.review) {
-        delete next.reviewStartNew; delete next.reviewAppendFrom; delete next.reviewRevisionChoice;
-      }
-      if (receipt.savedReviewID || receipt.review) { delete next.reviewSaveTitleFor; delete next.reviewSaveChoice; }
+      if (receipt.reviewStartNew || newInterviewTranscript(input) !== undefined) next = {};
+      if (receipt.savedReviewID || receipt.reviewSaveChoice || receipt.reviewSaveTitleFor) { delete next.reviewSaveTitleFor; delete next.reviewSaveChoice; }
       for (const key of ["reviewSaveTitleFor","reviewSaveChoice","reviewRevisionChoice","reviewAppendFrom","reviewStartNew"] as const)
         if (receipt[key] !== undefined) Object.assign(next, { [key]: receipt[key] });
       store.put("review_pending", { id: task.id, ...next });
     },
   });
-  if (/^(?:取消(?:保存|落盘|收录)?|算了)[。！!]*$/.test(input.trim()) && (state.reviewSaveChoice || state.reviewSaveTitleFor))
+  const cancelsSave = /^(?:取消(?:保存|落盘|收录)?|算了|(?:先不要|暂不|不)(?:保存|落盘|收录)(?:这份(?:面经)?|面经)?(?:了)?)[。！!]*$/.test(input.trim());
+  if (cancelsSave && (state.reviewSaveChoice || state.reviewSaveTitleFor))
     return finish("completed", { runID: run.id, conclusion: "已取消保存。", citations: [], gaps: [] }, undefined,
       () => { delete state.reviewSaveChoice; delete state.reviewSaveTitleFor; });
   const breakdown = (source: string, revision?: Parameters<typeof breakDownInterview>[6]) => reviewBreakdown(context, source, revision);
@@ -88,7 +87,7 @@ export async function prepareReviewWorkflow(context: RunContext): Promise<RunOut
   const pendingRevision = state.reviewRevisionChoice;
   const revisionReply = answer?.trim();
   if (pendingRevision && /^(?:取消(?:修订|修改)?|不改了)[。！!]*$/.test(revisionReply ?? ""))
-    return finish("completed", { runID: run.id, conclusion: "已取消修订。", citations: [], gaps: [] });
+    return finish("completed", { runID: run.id, conclusion: "已取消修订。", citations: [], gaps: [] }, undefined, () => { delete state.reviewRevisionChoice; });
   const revisionInput = answer && interviewRevisionNumber(answer) !== undefined ? answer : pendingRevision && (selectedDraftRunID || pendingRevision.candidateIDs.some(id => id === revisionReply || store.currentReviewDrafts(task.id).some(d => d.id === id && d.title === revisionReply))) ? pendingRevision.instruction : undefined;
   const revisionNumber = task.mode === "review" && !task.collaboration && revisionInput
     ? interviewRevisionNumber(revisionInput) : undefined;
@@ -109,67 +108,71 @@ export async function prepareReviewWorkflow(context: RunContext): Promise<RunOut
     return finish("completed", { runID: run.id, conclusion: review.feedback + confirmation, citations: [], gaps,
       review: { ...review, draftID: reviewDraftKey(draft), summaryTitle: draft.title } });
   }
-  const command = requestsReviewSave(input) || !!namedReviewSave(input);
+  const intent = parseReviewSave(input);
+  const titleApproval = !!state.reviewSaveTitleFor && /^就按这个标题写[。！!]*$/.test(input.trim());
+  const command = !!intent || titleApproval;
   const bare = bareConfirmation(input);
   const waitingForTitle = state.reviewSaveTitleFor;
-  const pendingTitle = waitingForTitle && answer && !command && !bare && !isInterviewMaterial(answer) &&
-    !/(查|搜|看看|列出|解释|介绍|请问|能否|什么|为什么|如何|怎么|面试官|新面经)/.test(answer) ? reviewTitleReply(answer) : undefined;
-  const namedSave = command ? namedReviewSave(input) : undefined;
+  const explicitTitle = answer?.trim().match(/^(?:标题|名字|名称)(?:叫|为|用|是|[：:])\s*(.+)$/)?.[1];
+  const pendingTitle = waitingForTitle && answer && !command && !bare && !isInterviewMaterial(answer)
+    ? readPendingTitle(answer, explicitTitle) : undefined;
+  const titleFromCommand = intent?.title ?? (intent ? namedReviewSave(input)?.title : undefined);
   const choice = state.reviewSaveChoice;
-  const selection = choice && answer && !command ? selectDraft(answer, choice.candidateIDs, store.currentReviewDrafts(task.id)) : undefined;
-  if (!task.collaboration && (command || bare || pendingTitle || selection)) {
-    const history = store.recentReviewReplies(task.id, command || pendingTitle ? -1 : 2);
+  const choiceReply = choice && answer && !command;
+  if (!task.collaboration && (command || bare || pendingTitle || choiceReply)) {
+    const drafts = store.currentReviewDrafts(task.id);
+    const history = store.recentReviewReplies(task.id, !drafts.length || intent?.target || waitingForTitle || choice ? -1 : 2);
     const last = history[0];
     const saved = last?.savedReviewID && store.get<ReviewMemory>("workspace_review", last.savedReviewID);
-    const drafts = store.currentReviewDrafts(task.id);
-    let candidates = drafts;
-    if (bare) candidates = drafts.filter(d => d.id === (waitingForTitle ?? (task.receipt?.runID ?? last?.id)));
-    else if (selection || pendingTitle) candidates = drafts.filter(d => d.id === (selection ?? waitingForTitle));
-    else if (drafts.length > 1) {
-      const named = drafts.filter(d => input.includes(d.title) || input.includes(d.id));
-      if (named.length) candidates = named;
+    const prose = !drafts.length || intent?.target || waitingForTitle || choice
+      ? recoverReviewSaveCandidates(store, task.id, history) : [];
+    const all = [...drafts, ...prose];
+    const selection = choiceReply ? selectDraft(answer, choice.candidateIDs, all) : undefined;
+    const staleID = selection ?? (choiceReply && choice.candidateIDs.includes(answer.trim()) ? answer.trim() : undefined);
+    const pinnedID = staleID ?? (!intent?.target && waitingForTitle ? waitingForTitle : undefined);
+    const repeatChoice = choice && !intent?.target && !pinnedID && (bare || command);
+    let candidates = drafts.length ? drafts : prose;
+    if (intent?.target) candidates = matchReviewSaveTarget(all, intent.target);
+    else if (pinnedID) candidates = all.filter(({ id }) => id === pinnedID);
+    else if (bare && !repeatChoice) candidates = [...drafts, ...prose.filter(({ canConfirm }) => canConfirm)]
+      .filter(({ id }) => id === (task.receipt?.runID ?? last?.id));
+    const count = intent && namedReviewSave(input)?.count;
+    if (count !== undefined) candidates = candidates.filter(({ review }) =>
+      (review.breakdown?.groups?.at(-1)?.number ?? lastReviewGroupNumber(review.summaryMarkdown ?? "")) === count);
+    const isSaveTurn = command || bare || !!pendingTitle || !!staleID;
+    if (repeatChoice || (isSaveTurn && candidates.length > 1)) {
+      const ids = repeatChoice ? choice.candidateIDs : candidates.map(({ id }) => id);
+      const options = ids.map((id, index) => {
+        const draft = all.find((item) => item.id === id);
+        const groups = draft && (draft.review.breakdown?.groups?.length ?? lastReviewGroupNumber(draft.review.summaryMarkdown ?? ""));
+        return (index + 1) + ". " + (draft ? draft.title + " · " + groups + " 组" : "草稿版本已失效");
+      });
+      const question = "请选择要落盘的草稿（回复序号或完整标题）：\n" + options.join("\n");
+      return finish("awaiting_user", { runID: run.id, conclusion: question, citations: [], gaps: [question],
+        reviewSaveChoice: { candidateIDs: ids, title: titleFromCommand ?? (repeatChoice ? choice.title : undefined) } }, "USER_REQUIRED");
     }
-    if (candidates.length > 1 || (choice && bare && !waitingForTitle)) {
-      const offered = candidates.length ? candidates : drafts.filter(d => choice?.candidateIDs.includes(d.id));
-      const question = "请选择要落盘的草稿（回复序号或完整标题）：\n" + offered.map((d,i) =>
-        (i+1) + ". " + d.title + " · " + (d.review.breakdown?.groups?.length ?? lastReviewGroupNumber(d.review.summaryMarkdown ?? "")) + " 组").join("\n");
-      return finish("awaiting_user", {runID:run.id, conclusion:question, citations:[], gaps:[question],
-        reviewSaveChoice:{candidateIDs:offered.map(d=>d.id),title:namedSave?.title ?? choice?.title}}, "USER_REQUIRED");
-    }
-    const eligible = history.filter(r => !store.get("workspace_review_dismissed",r.id));
-    const target = pendingTitle ? waitingForTitle : undefined;
-    const offset = target ? eligible.findIndex(r => r.id === target) : 0;
-    const replies = offset < 0 ? [] : eligible.slice(offset);
-    let draft = candidates[0];
-    let date: string | undefined;
-    if (!draft && !drafts.length && !selection && replies.length && (command || pendingTitle || !task.receipt || task.receipt.runID === last?.id)) {
-      for (let i=0; i<replies.length; i++) {
-        const slice = replies.slice(i);
-        const recovered = recoverInterviewDraft(task.id, slice.slice(0,1));
-        const candidate = confirmedReviewDraft(task.id, slice) ?? recovered ??
-          (command || pendingTitle ? collectNamedReviewDraft(task.id, slice, namedSave?.title ?? "面试复盘", namedSave?.count) : undefined);
-        if (candidate && (!target || candidate.id === target) && (!bare || candidate.id === last?.id)) {
-          draft = candidate; date = recovered?.interviewDate; break;
-        }
-        if (bare || target) break;
-      }
-    }
+    const draft = isSaveTurn ? candidates[0] : undefined;
+    const legacy = prose.find(({ id }) => id === draft?.id);
+    const suggested = legacy?.suggestedTitle;
+    const clearSave = () => { delete state.reviewSaveTitleFor; delete state.reviewSaveChoice; };
     if (draft) {
-      const suggested = suggestedReviewTitle(eligible.find(r=>r.id===draft.id)?.conclusion ?? "");
-      if (!pendingTitle && !namedSave && !selection && !bare && reviewSaveNeedsTitle(input) && !isReviewConfirmation(input) && !suggested) {
-        const question = "请回复要保存的面经标题。";
+      if (!pendingTitle && !titleFromCommand && !selection && !bare && reviewSaveNeedsTitle(input) && !isReviewConfirmation(input) && !suggested) {
+        const question = "请回复要保存的面经标题。例如「标题：Redis 缓存」。";
         return finish("awaiting_user",{runID:run.id,conclusion:question,citations:[],gaps:[question],reviewSaveTitleFor:draft.id},"USER_REQUIRED");
       }
       const update = reviewContinuationTarget(draft.review);
       const title = (update && store.get<ReviewMemory>("workspace_review",update.memoryID)?.title) ??
-        pendingTitle ?? namedSave?.title ?? (selection ? choice?.title : undefined) ?? suggested ?? draft.title;
+        pendingTitle ?? titleFromCommand ?? (selection ? choice?.title : undefined) ?? suggested ?? draft.title;
       const selected = draft;
       return finish("completed",{runID:run.id,conclusion:"已将「"+title+"」保存到工作区记忆。",citations:[],gaps:[],savedReviewID:update?.memoryID ?? draft.id},
-        undefined,()=>{saveReviewMemory(store,selected,title,{interviewDate:date});});
+        undefined,()=>{saveReviewMemory(store,selected,title,{interviewDate:legacy?.interviewDate});});
     }
-    if (saved && (bare || command) && !drafts.length)
+    if (isSaveTurn && pinnedID)
+      return finish("completed", { runID: run.id, conclusion: "选中的面经草稿版本已失效，请重新发起保存。", citations: [], gaps: [] },
+        undefined, clearSave);
+    if (saved && (bare || command) && !intent?.target && !titleFromCommand && !all.length)
       return finish("completed",{runID:run.id,conclusion:"已收录「"+saved.title+"」。",citations:[],gaps:[],savedReviewID:saved.id});
-    if (command || pendingTitle || selection)
+    if (command)
       return finish("completed",{runID:run.id,conclusion:"本会话没有匹配的待落盘草稿，请先整理面经。",citations:[],gaps:[]});
   }
   const updateCommand = task.mode === "review" && !task.collaboration ? savedReviewUpdateCommand(input) : undefined;
@@ -206,6 +209,12 @@ export async function prepareReviewWorkflow(context: RunContext): Promise<RunOut
     selectedDraftRunID = "saved:" + matches[0]!.id;
   }
   const hasInterviewMaterial = isInterviewMaterial(input);
+  // A request to coach one answer must not be consumed as a transcript or appended to a prior draft.
+  if (context.modelAvailable && hasInterviewMaterial && !task.collaboration && !selectedDraftRunID) {
+    const instruction = input.split(/(?:面试官|候选人|interviewer|candidate)\s*[:：]/i, 1)[0]!.trim();
+    if (/^(?:请|帮我|麻烦)?\s*(?:只|仅)?(?:点评|评价|评估).{0,12}(?:这道|一道|单道|这一道|这个|这条|单个)(?:面试)?(?:题|回答|问答)/.test(instruction)
+        && !requestsInterviewReview(instruction)) return;
+  }
   const newReview = task.mode === "review" && !task.collaboration
     ? newInterviewTranscript(input) ?? (state.reviewStartNew && hasInterviewMaterial ? input.trim() : undefined)
     : undefined;
@@ -222,17 +231,18 @@ export async function prepareReviewWorkflow(context: RunContext): Promise<RunOut
     return finish("completed", { runID: run.id, conclusion: savedReviewLookup, citations: [], gaps: [],
       ...(reviewMemoryReferences.length ? { reviewMemoryReferences } : {}) });
   const interviewMaterial = task.mode === "review" && !task.collaboration && (newReview !== undefined || hasInterviewMaterial);
-  const reviewCandidates = task.mode === "review" ? store.reviewCandidates(task.id) : [];
-  const previousBreakdown = reviewCandidates.find(({ review }) => review.breakdown);
   const supplement = continuation ? continuation[2]!.trim()
     : task.mode === "review" && !task.collaboration ? interviewSupplement(interviewText) : undefined;
+  const wantsReview = task.mode === "review" && !task.collaboration && requestsInterviewReview(interviewText);
+  const reviewCandidates = task.mode === "review" && (interviewMaterial || wantsReview || supplement !== undefined)
+    ? store.reviewCandidates(task.id) : [];
   const pendingSupplement = task.mode === "review" ? selectedDraftRunID ?? state.reviewAppendFrom : undefined;
   const currentDraft = interviewMaterial && newReview === undefined
     ? store.currentReviewDrafts(task.id).find(({ id, review }) =>
       id === reviewCandidates[0]?.id && review.breakdown?.groups?.length)
     : undefined;
   if (pendingSupplement && /^(?:取消补充|不补充了)[。！!]*$/.test(interviewText.trim())) {
-    return finish("completed", { runID: run.id, conclusion: "已取消补充。", citations: [], gaps: [] });
+    return finish("completed", { runID: run.id, conclusion: "已取消补充。", citations: [], gaps: [] }, undefined, () => { delete state.reviewAppendFrom; });
   }
   if (revisionNumber === undefined &&
       (supplement !== undefined || (pendingSupplement && interviewMaterial && newReview === undefined) || currentDraft)) {
@@ -273,7 +283,8 @@ export async function prepareReviewWorkflow(context: RunContext): Promise<RunOut
       ? " 可以继续贴补充内容，发完后回复「确认」更新原面经。"
       : " 可以继续贴转写，全部发完后回复「确认」收录。";
     return finish("completed", { runID: run.id, conclusion: review.feedback + next,
-      citations: [], gaps: result.gaps, review: { ...review, draftID: reviewDraftKey(base), summaryTitle: base.title } });
+      citations: [], gaps: result.gaps, review: { ...review, draftID: reviewDraftKey(base), summaryTitle: base.title } },
+    undefined, () => { delete state.reviewAppendFrom; });
   }
   if (revisionNumber !== undefined) {
     const respond = (conclusion: string) => finish("completed", { runID: run.id, conclusion, citations: [], gaps: [] });
@@ -328,9 +339,10 @@ export async function prepareReviewWorkflow(context: RunContext): Promise<RunOut
     return finish("completed", { runID: run.id, conclusion, citations: [], gaps,
       review: { ...review, draftID: reviewDraftKey(target), summaryTitle: target.title } }, undefined, () => {
         if (!store.currentReviewDrafts(task.id).some(({ id }) => id === target.id)) throw new Error("REVIEW_DRAFT_STALE");
+        delete state.reviewRevisionChoice;
       });
   }
-  const wantsReview = task.mode === "review" && !task.collaboration && requestsInterviewReview(interviewText);
+  const previousBreakdown = reviewCandidates.find(({ review }) => review.breakdown);
   const priorTranscript = previousBreakdown?.review.breakdown?.sourceText;
   if (wantsReview && !interviewMaterial && previousBreakdown?.review.breakdown?.prefixMarkdown) {
     const review = previousBreakdown.review;
@@ -379,4 +391,13 @@ function selectDraft(input: string, ids: string[], drafts: { id: string; title: 
   if (index) return ids[Number(index[1]) - 1];
   const matches = drafts.filter(d => ids.includes(d.id) && (d.title === value || d.id === value));
   return matches.length === 1 ? matches[0]?.id : undefined;
+}
+
+function readPendingTitle(input: string, explicitTitle?: string) {
+  const value = input.trim();
+  if (explicitTitle) return reviewTitleReply(explicitTitle);
+  if (/^[「『“"].+[」』”"]$/.test(value)) return reviewTitleReply(value);
+  if (!/(?:面试|面经|复盘|[一二三四五终]面)(?:[（(][^（）()]+[）)])?$/.test(value) ||
+      /^(?:看|读|请|我想|我希望|想|聊|继续|讨论|关于|说说|谈谈|换|给我|帮我)|查|搜|列出|解释|请问|能否|什么|为什么|如何|怎么|面试官|新面经|讲讲|谢谢|你好|再说|等一下|不要|先聊|有哪些/.test(value)) return;
+  return reviewTitleReply(value);
 }

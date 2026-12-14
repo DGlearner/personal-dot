@@ -1,8 +1,9 @@
 import type { FastifyInstance } from "fastify";
 import { Type } from "typebox";
 import type { Store } from "../infra/db.js";
+import { finishDraftAction } from "../agents/pending-action.js";
 import type { ProjectMemory, Repository, ResumeMemory, ResumePdfMemory, ReviewMemory } from "../types.js";
-import { saveReviewMemory } from "../agents/interview-review/memory.js";
+import { lastReviewGroupNumber, saveReviewMemory } from "../agents/interview-review/memory.js";
 import { withInterviewReviewFormat } from "../agents/interview-review/format-review.js";
 import { editResumeMemory, resumeMemoryWithVerification } from "../agents/resume/memory.js";
 import { now } from "../utils.js";
@@ -112,6 +113,12 @@ export function registerWorkspaceMemoryRoutes(
     );
   });
 
+  app.get("/api/tasks/:id/review-drafts", async (request) => ({
+    candidates: store.currentReviewDrafts(param(request)).map(({ id, title, review }) => ({
+      id, title, groups: review.breakdown?.groups?.length ?? lastReviewGroupNumber(review.summaryMarkdown ?? ""),
+    })),
+  }));
+
   app.get("/api/workspace-memory/review", async () => {
     const saved = store.list<ReviewMemory>("workspace_review");
     const formatEntry = <T extends { review: ReviewMemory["review"] }>(entry: T): T =>
@@ -149,6 +156,7 @@ export function registerWorkspaceMemoryRoutes(
         throw new Error("NOT_FOUND");
       if (store.get<ReviewMemory>("workspace_review", runID))
         throw new Error("REVIEW_CONFLICT");
+      finishDraftAction(store, taskID, runID);
       return store.get<{ id: string; dismissedAt: string }>("workspace_review_dismissed", runID) ??
         store.put("workspace_review_dismissed", { id: runID, dismissedAt: now() });
     });
@@ -174,10 +182,12 @@ export function registerWorkspaceMemoryRoutes(
       }
       const candidate = store.reviewCandidates(taskID).find(({ id }) => id === runID);
       if (!candidate) throw new Error("NOT_FOUND");
-      return saveReviewMemory(store, candidate, title.trim(), {
+      const saved = saveReviewMemory(store, candidate, title.trim(), {
         interviewDate,
         notes: notes?.trim() || undefined,
       });
+      finishDraftAction(store, taskID, runID);
+      return saved;
     });
   });
 }

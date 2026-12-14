@@ -55,9 +55,9 @@ export function scoreReviewMemory(entry: ReviewMemory, query: string): number {
     : Math.ceil(normalizedTokens.length * 0.66);
   if (matchedTokens.length < minMatches) return 0;
 
-  let score = 0;
-  if (titleText === normalized) score += 100;
-  else if (titleText.includes(normalized)) score += 60;
+  let score = matchedTokens.length * 1000;
+  if (titleText === normalized) score += 600;
+  else if (titleText.includes(normalized)) score += 500;
   if (matchedTokens.length === normalizedTokens.length) score += 40;
 
   for (const token of matchedTokens) {
@@ -76,7 +76,7 @@ export function matchesReviewMemory(entry: ReviewMemory, query: string) {
 
 export function lookupSavedInterviewReviews(store: Store, input: string, references: ReviewMemoryReference[]): string | undefined {
   const text = input.trim()
-    .replace(/^(?:(?:嗯|那|对了|顺便|麻烦|再|另外)[，,\s]+)+/, "")
+    .replace(/^(?:(?:你好|您好|嗯|那|对了|顺便|麻烦|再|另外)[，,\s]+)+/, "")
     .replace(/^再(?=(?:查看|打开|检索|搜索|查找|查|找|看看|看))/, "")
     .replace(/[。？！?!]+$/, "");
   const listRequest = text.length <= 120 && (
@@ -140,7 +140,7 @@ export function findSavedInterviewReviews(entries: ReviewMemory[], key: string, 
     .filter(({ score }) => score > 0)
     .sort((a, b) => b.score - a.score || a.index - b.index)
     .map(({ entry }) => entry);
-  const matches = exact.length ? exact : titleMatches.length ? titleMatches : scoredMatches;
+  const matches = exact.length ? exact : opens && titleMatches.length ? titleMatches : scoredMatches;
   if (options.fallbackOnMiss && !matches.length) return;
   if (!matches.length) return "已收录的面经中没有找到「" + key + "」。\n\n" + footer;
   if (opens && matches.length === 1) {

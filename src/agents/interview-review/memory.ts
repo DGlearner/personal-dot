@@ -217,7 +217,7 @@ export function saveReviewMemory(
   const existing = store.get<ReviewMemory>("workspace_review", candidate.id) ?? appliedReviewContinuation(store, candidate.id);
   if (existing) return existing;
   if (store.get("workspace_review_dismissed", candidate.id) ||
-      (candidate.review.breakdown && store.reviewCandidates(candidate.taskID).some(({ id }) => id === candidate.id) &&
+      (store.reviewCandidates(candidate.taskID).some(({ id }) => id === candidate.id) &&
         !store.currentReviewDrafts(candidate.taskID).some(({ id }) => id === candidate.id)))
     throw new Error("REVIEW_DRAFT_STALE");
   const review = withInterviewReviewFormat(candidate.review);

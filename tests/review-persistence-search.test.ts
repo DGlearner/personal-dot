@@ -1,3 +1,6 @@
+import { createApp } from "../src/server.js";
+import { GitWorkspace } from "../src/infra/git.js";
+import { requestsReviewSave } from "../src/agents/interview-review/save-intent.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { routeGroupMessage } from "../src/agents/group-routing.js";
@@ -25,6 +28,108 @@ function seedReviewTask(store: Store, taskID = "review-task-1"): Task {
     status: "completed",
   });
 }
+
+for (const structured of [true, false]) {
+  for (const savePath of ["workflow", "tool"] as const) {
+    for (const [input, title] of [
+      ["保存腾讯二面那份面经", undefined],
+      ["保存面经需要什么条件", undefined],
+      ["如果我说\n请帮我保存字节一面", undefined],
+      ["请不要保存字节一面\n帮我保存这份面经", undefined],
+      ["帮我把腾讯二面那份面经保存为「缓存面试」", undefined],
+      ["保存为缓存面试，但先不要执行", undefined],
+      ["保存为Redis底层原理一面", "Redis底层原理一面"],
+      ["麻烦你，\n能帮我把字节一面那份面经落盘吗？\n标题：缓存面试", "缓存面试"],
+    ] as const) {
+      test(`${savePath} / ${structured ? "结构化" : "纯文本"} / ${input}`, async () => {
+        const store = new Store(":memory:");
+        try {
+          const task = seedReviewTask(store);
+          store.event(task.id, "byte-draft", "run_stopped", { status: "completed", receipt: {
+            conclusion: "# 字节一面\n## Q1：缓存\n- 历史回答：Redis",
+            review: structured ? { draftID: "byte", summaryTitle: "字节一面", quote: "", practice: "", feedback: "Redis" } : undefined,
+          } });
+          if (savePath === "workflow") {
+            const outcome = await prepareReviewWorkflow({
+              task, store, answer: input, git: undefined as never, signal: new AbortController().signal, event() {},
+              run: { id: "test-run", taskID: task.id, status: "planning", createdAt: task.createdAt, configuration: "test" },
+            });
+            outcome?.commit?.();
+          } else {
+            await saveInterviewMemoryTool(store, task.id, input, () => {})
+              .execute("tool-call", { draftRunID: "byte-draft" });
+          }
+          assert.deepEqual(store.list<ReviewMemory>("workspace_review").map(record => [record.id, record.title]),
+            title ? [["byte-draft", title]] : []);
+        } finally { store.close(); }
+      });
+    }
+  }
+}
+
+test("save replies keep their original target across an interruption and reject expired positions", async () => {
+  const store = new Store(":memory:");
+  const app = createApp({ store, git: new GitWorkspace() });
+  let serial = 0;
+  const seedDraft = (task: Task, version: string, title: string, draftID = version) =>
+    store.event(task.id, version, "run_stopped", { status: "completed", receipt: {
+      conclusion: "已生成面经", review: { draftID, summaryTitle: title, quote: "", practice: "", feedback: "待核对" },
+    } });
+  const send = async (task: Task, answer: string) => {
+    const url = "/api/tasks/" + task.id;
+    const response = await app.inject({ method: "POST", url: url + "/runs", payload: { answer },
+      headers: { host: "localhost", "idempotency-key": "save-state-" + ++serial } });
+    assert.equal(response.statusCode, 202, response.body);
+    const runID = response.json().id;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const current = store.task(task.id);
+      if (current.receipt?.runID === runID && !["planning", "executing"].includes(current.status)) return current;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.fail("run did not finish");
+  };
+  try {
+    const task = seedReviewTask(store);
+    seedDraft(task, "byte-v1", "字节一面");
+    assert.match((await send(task, "保存腾讯二面那份面经")).receipt!.conclusion, /没有匹配/);
+    await send(task, "保存面经需要什么条件");
+    assert.equal(store.list("workspace_review").length, 0);
+
+    seedDraft(task, "tencent-v1", "腾讯二面", "tencent");
+    const choose = await send(task, "保存为Redis底层原理一面");
+    assert.equal(choose.status, "awaiting_user");
+    await send(task, "我想了解这场面试");
+    seedDraft(task, "tencent-v2", "腾讯二面", "tencent");
+    const repeated = await send(task, "确认");
+    assert.match(repeated.receipt!.conclusion, /1\. 草稿版本已失效\n2\. 字节一面/);
+    assert.match((await send(task, "1")).receipt!.conclusion, /版本已失效/);
+    assert.equal(store.list("workspace_review").length, 0);
+    await send(task, "保存为Redis底层原理一面");
+    await send(task, "你好");
+    const saved = await send(task, "2");
+    assert.equal(saved.receipt?.savedReviewID, "byte-v1");
+    assert.equal(store.get<ReviewMemory>("workspace_review", "byte-v1")?.title, "Redis底层原理一面");
+
+    const partial = seedReviewTask(store, "partial");
+    seedDraft(partial, "partial-v1", "默认标题");
+    assert.equal((await send(partial, "先落盘这一部分")).status, "awaiting_user");
+    await send(partial, "我想了解这场面试");
+    assert.equal(store.get("workspace_review", "partial-v1"), undefined);
+    assert.equal((await send(partial, "确认")).receipt?.savedReviewID, "partial-v1");
+
+    const cancelled = seedReviewTask(store, "cancelled-save");
+    seedDraft(cancelled, "pending-v1", "默认标题");
+    assert.equal((await send(cancelled, "先落盘这一部分")).status, "awaiting_user");
+    const pending = store.get<Record<string, unknown>>("review_pending", cancelled.id);
+    store.put("review_pending", { ...pending, id: cancelled.id, reviewAppendFrom: "pending-v1" });
+    assert.match((await send(cancelled, "先不要保存这份")).receipt!.conclusion, /已取消保存/);
+    const afterCancel = store.get<Record<string, unknown>>("review_pending", cancelled.id);
+    assert.equal(afterCancel?.reviewAppendFrom, "pending-v1");
+    assert.equal(afterCancel?.reviewSaveTitleFor, undefined);
+    await send(cancelled, "确认");
+    assert.equal(store.get("workspace_review", "pending-v1"), undefined);
+  } finally { await app.close(); store.close(); }
+});
 
 test("save_interview_memory accepts polite questions, model-suggested titles, and clears review_pending", async () => {
   const store = new Store(":memory:");
@@ -236,4 +341,66 @@ test("multi-token search, relevance ranking, searchTerms on quote, and relaxed f
   } finally {
     store.close();
   }
+});
+
+test("search_memory pages past the first three reviews in stable rank order", async () => {
+  const store = new Store(":memory:");
+  try {
+    const task = seedReviewTask(store, "review-search-pagination");
+    const longText = "涉及事件游标恢复。".repeat(400);
+    for (const id of ["fourth", "third", "second", "first"]) {
+      saveReviewMemory(store, {
+        id, taskID: task.id, title: "故障恢复面经 " + id, reviewedAt: task.createdAt,
+        review: { quote: "", practice: "", feedback: longText, summaryMarkdown: longText },
+      }, "故障恢复面经 " + id);
+    }
+    const references: string[] = [];
+    const search = searchMemory(store, task, ({ id }) => references.push(id));
+    async function find(query: string, page?: { offset: number; limit: number }) {
+      const result = await search.execute("search", { query, ...page });
+      const content = result.content[0];
+      assert.equal(content?.type, "text");
+      return JSON.parse(content.text) as { id: string; feedback: string; summaryPreview: string }[];
+    }
+    const first = await find("事件游标");
+    assert.deepEqual(first.map(({ id }) => id), ["first", "second", "third"]);
+    const next = await find("事件游标", { offset: 3, limit: 3 });
+    assert.deepEqual(next.map(({ id }) => id), ["fourth"]);
+    assert.deepEqual(references, ["first", "second", "third", "fourth"]);
+    assert.ok([...first, ...next].every(hit => hit.feedback.length <= 240 && hit.summaryPreview.length <= 400));
+    assert.deepEqual(await find("事件游标", { offset: 6, limit: 3 }), []);
+    assert.deepEqual(await find("没有命中的关键词", { offset: 0, limit: 3 }), []);
+    assert.deepEqual(await find("事件游标", { offset: -1, limit: 3 }), []);
+    assert.deepEqual(await find("事件游标", { offset: 0, limit: 11 }), []);
+  } finally {
+    store.close();
+  }
+});
+
+test("only explicit requests save after a long detour, including legacy prose", async () => {
+  for (const text of ["不要保存", "怎么保存面经", "如果帮我落盘会怎样", "保存了吗？", "保存的原理是什么", "好的"])
+    assert.equal(requestsReviewSave(text), false, text);
+  const store = new Store(":memory:");
+  try {
+    for (const structured of [true, false]) {
+      const id = structured ? "structured" : "legacy";
+      const task = seedReviewTask(store, id);
+      store.event(id, id, "run_stopped", { status: "completed", receipt: {
+        conclusion: "# 字节一面\n## Q1：缓存\n- 历史回答：Redis",
+        review: structured ? { draftID: id, summaryTitle: "字节一面", quote: "", practice: "", feedback: "Redis" } : undefined,
+      } });
+      for (let i = 0; i < 15; i++) store.event(id, id+i, "run_stopped", {
+        status: "completed", receipt: { conclusion: "普通追问" },
+      });
+      const ask = (answer: string) => prepareReviewWorkflow({
+        task, store, answer, git: undefined as never, signal: new AbortController().signal, event() {},
+        run: { id: "run", taskID: id, status: "planning", createdAt: task.createdAt, configuration: "test" },
+      });
+      assert.equal((await ask("确认"))?.receipt.savedReviewID, undefined);
+      const save = await ask("能帮我把前面那份面经落盘吗？");
+      assert.equal(save?.receipt.savedReviewID, id);
+      save?.commit?.();
+      assert.equal(store.get<ReviewMemory>("workspace_review", id)?.title, "字节一面");
+    }
+  } finally { store.close(); }
 });

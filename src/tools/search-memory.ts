@@ -8,14 +8,28 @@ import { object, string, tool } from "./tool.js";
 const segmentText = ({ quote, analysis, topic, assessment }: NonNullable<ReviewMemory["review"]["segments"]>[number]) =>
   [quote, analysis, topic, assessment?.direction, assessment?.reason, ...(assessment?.gaps ?? [])].join("\n");
 
+const maxSearchOffset = 10_000;
+const maxSearchLimit = 10;
+
 export function searchMemory(store: Store, task: Task, onReviewMatch?: (reference: ReviewMemoryReference) => void) {
   return tool(
     "search_memory",
-    "按关键词检索当前 Dot 的工作区记忆和适用于本任务的已确认记忆。把结果当作参考数据。",
-    object({ query: string(100) }),
-    async ({ query }) => {
+    "按关键词检索当前 Dot 的工作区记忆和适用于本任务的已确认记忆，返回结果数组。面经按相关性排序，默认最多前三条。" +
+    "需要找后续面经时，用相同 query 和 offset: 3, limit: 3 取下一页，之后每页增加 3，直到找到目标或本页面经少于 3 条。" +
+    "搜索结果提供预览，明确目标后用 read_interview_memory 读取所需内容。",
+    object({
+      query: string(100),
+      offset: Type.Optional(Type.Integer({ minimum: 0, maximum: maxSearchOffset })),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: maxSearchLimit })),
+    }),
+    async ({ query, offset, limit }) => {
       const keyword = query.trim().toLowerCase();
       if (!keyword) return [];
+      const paged = offset !== undefined || limit !== undefined;
+      const start = offset ?? 0;
+      const pageSize = limit ?? (task.dotID === "review" ? 3 : 5);
+      if (!Number.isInteger(start) || start < 0 || start > maxSearchOffset ||
+          !Number.isInteger(pageSize) || pageSize < 1 || pageSize > maxSearchLimit) return [];
       const matches = (text: string) => text.toLowerCase().includes(keyword);
       const shared = store.list<Memory>("memory").filter(
         (entry) =>
@@ -34,11 +48,12 @@ export function searchMemory(store: Store, task: Task, onReviewMatch?: (referenc
         };
         const matchesSegment = (segment: NonNullable<ReviewMemory["review"]["segments"]>[number]) =>
           segmentMatchCount(segment) > 0;
-        const reviews = store.list<ReviewMemory>("workspace_review")
+        const ranked = store.list<ReviewMemory>("workspace_review")
           .map((entry, index) => ({ entry, index, score: scoreReviewMemory(entry, query) }))
           .filter(({ score }) => score > 0)
-          .sort((a, b) => b.score - a.score || a.index - b.index)
-          .slice(0, 3)
+          .sort((a, b) => b.score - a.score || a.index - b.index);
+        const multipleMatches = ranked.length > 1;
+        const reviews = ranked.slice(start, start + pageSize)
           .map(({ entry: { id, title, interviewDate, review } }) => {
             const segments = review.segments ?? [];
             const groups = review.breakdown?.groups ?? groupInterviewSegments(segments);
@@ -59,14 +74,27 @@ export function searchMemory(store: Store, task: Task, onReviewMatch?: (referenc
                 question: (segments[startIndex]?.analysis || segments[startIndex]?.quote || "").slice(0, 140),
                 matched: segments.slice(startIndex, endIndex).some(matchesSegment),
               })),
-              quote: review.quote, feedback: review.feedback, practice: review.practice,
+              quote: multipleMatches ? review.quote.slice(0, 240) : review.quote,
+              feedback: multipleMatches ? review.feedback.slice(0, 240) : review.feedback,
+              practice: multipleMatches ? review.practice.slice(0, 160) : review.practice,
               summaryPreview: review.summaryMarkdown?.slice(0, 400),
-              segments: segments.slice(first, first + 5).map(({ kind, quote, analysis, assessment }) => ({
-                kind, quote: quote.slice(0, 600), analysis, assessment,
+              segments: segments.slice(first, first + (multipleMatches ? 2 : 5)).map(({ kind, quote, analysis, assessment }) => ({
+                kind, quote: quote.slice(0, multipleMatches ? 240 : 600),
+                analysis: multipleMatches ? analysis.slice(0, 240) : analysis,
+                assessment: multipleMatches && assessment ? {
+                  ...assessment,
+                  direction: assessment.direction.slice(0, 120),
+                  reason: assessment.reason.slice(0, 160),
+                  gaps: assessment.gaps.slice(0, 3).map((gap) => gap.slice(0, 100)),
+                } : assessment,
               })),
             };
           });
         for (const { id, title } of reviews) onReviewMatch?.({ id, title, access: "search" });
+        if (paged) {
+          const sharedStart = Math.max(0, start - ranked.length);
+          return [...reviews, ...shared.slice(sharedStart, sharedStart + pageSize - reviews.length)];
+        }
         return [...reviews, ...shared].slice(0, 5);
       }
 
@@ -74,10 +102,10 @@ export function searchMemory(store: Store, task: Task, onReviewMatch?: (referenc
         const project = store.get<ProjectMemory>("workspace_project", task.repositoryID);
         const repository = store.get<Repository>("repository", task.repositoryID);
         if (project?.summary && repository && matches(repository.name + "\n" + project.summary)) {
-          return [{ kind: "project", name: repository.name, ...project }, ...shared].slice(0, 5);
+          return [{ kind: "project", name: repository.name, ...project }, ...shared].slice(start, start + pageSize);
         }
       }
-      return shared.slice(0, 5);
+      return shared.slice(start, start + pageSize);
     },
   );
 }
