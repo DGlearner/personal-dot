@@ -5,10 +5,14 @@ import type { GitWorkspace } from "../infra/git.js";
 import type { Receipt, Run, RunUsage, Task, TaskStatus } from "../types.js";
 import type { PiModel } from "../infra/model.js";
 import type { BudgetProfileName } from "./budget.js";
+import type { RunCheckpoints } from "./checkpoint.js";
+import type { TaskPlan } from "./task-plan.js";
 
 export type WorkflowToolTracing = { tool: (tool: AgentTool<any>) => AgentTool<any> };
 
 export type RunContext = {
+  createPlan?: (objectives: readonly string[]) => TaskPlan;
+  checkpoints?: RunCheckpoints;
   task: Task;
   run: Run;
   answer?: string;

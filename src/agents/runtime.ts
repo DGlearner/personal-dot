@@ -1,4 +1,6 @@
 import { Agent } from "@earendil-works/pi-agent-core";
+import { RunCheckpoints } from "./checkpoint.js";
+import { TaskPlan } from "./task-plan.js";
 import type { Store } from "../infra/db.js";
 import type { GitWorkspace } from "../infra/git.js";
 import type { Span } from "@opentelemetry/api";
@@ -232,13 +234,18 @@ export class DotRuntime {
       span?.addEvent("state_changed", { status });
     };
     const searchedReviewMemories = new Map<string, NonNullable<Receipt["reviewMemoryReferences"]>[number]>();
-    const saveOutcome = (status: TaskStatus, receipt: Receipt, reason?: string, commit?: () => void, emitAssistant?: boolean) =>
-      saveRunOutcome({
-        store: this.store, dot, task, run, status, receipt, reason, commit, emitAssistant, usage,
+    const checkpoints = new RunCheckpoints(this.store, task, run, signal);
+    let taskPlan: TaskPlan | undefined;
+    const saveOutcome = (status: TaskStatus, receipt: Receipt, reason?: string, commit?: () => void, emitAssistant?: boolean) => {
+      return saveRunOutcome({
+        store: this.store, dot, task, run, status, receipt, reason, emitAssistant,
+        usage,
+        commit: () => { commit?.(); checkpoints.finish(); },
         budget: ledger.limits, toolCalls: ledger.toolCalls, searchedReviewMemories,
         verifiedSource: groupRun.verifiedSource, verifiedHandoff: groupRun.verifiedHandoff,
         preparedSource: prepared?.repositorySource, turnID: mentions?.turn?.id, event, tracing, span,
       });
+    };
     let parallelAwaited = false;
     const finish = async (status: TaskStatus, receipt: Receipt, reason?: string, commit?: () => void, emitAssistant?: boolean) => {
       if (groupRun.parallelReplies && !parallelAwaited) {
@@ -247,6 +254,8 @@ export class DotRuntime {
         if (signal.reason?.message === "RUN_CANCELLED" && status !== "cancelled")
           return saveOutcome("cancelled", receipt, "RUN_CANCELLED");
       }
+      const outcome = taskPlan?.finalize({ status, receipt, reason, commit });
+      if (outcome) return saveOutcome(outcome.status, outcome.receipt, outcome.reason, outcome.commit, emitAssistant);
       return saveOutcome(status, receipt, reason, commit, emitAssistant);
     };
 
@@ -289,6 +298,13 @@ export class DotRuntime {
       }, "USER_REQUIRED");
       const { verifiedHandoff } = groupRun;
       const execution = await (selfIntroduction ? dots.chat : dot).prepare({
+        createPlan: objectives => {
+          signal.throwIfAborted();
+          if (taskPlan) throw new Error("TASK_PLAN_EXISTS");
+          taskPlan = new TaskPlan(objectives, snapshot => event("task_plan_updated", snapshot));
+          return taskPlan;
+        },
+        checkpoints,
         task: verifiedHandoff ? { ...task, evidenceHandoff: verifiedHandoff } : task,
         run,
         answer,

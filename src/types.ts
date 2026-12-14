@@ -92,7 +92,16 @@ export type Citation = {
 };
 export type ReviewMemoryReference = { id: string; title: string; access: "search" | "read" };
 
+export type PlanStep = {
+  id: number;
+  objective: string;
+  status: "pending" | "running" | "completed" | "blocked";
+  reason?: string;
+};
+export type TaskPlanSnapshot = { steps: PlanStep[] };
+
 export type Receipt = {
+  taskPlan?: TaskPlanSnapshot;
   runID: string;
   conclusion: string;
   citations: Citation[];
