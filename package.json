@@ -10,6 +10,8 @@
     "dev": "node --env-file-if-exists=.env --import tsx src/server.ts",
     "build": "tsc -p tsconfig.json",
     "build:showcase": "node scripts/build-showcase.mjs",
+    "backup": "node scripts/workspace-snapshot.mjs backup",
+    "restore": "node scripts/workspace-snapshot.mjs restore",
     "start": "node --env-file-if-exists=.env dist/src/server.js",
     "typecheck": "tsc --noEmit",
     "demo:repo": "node --import tsx scripts/demo-repo.ts",
