@@ -1,4 +1,5 @@
 import type { DotExecutionPolicy } from "../definition.js";
+import type { TaskPlan } from "../task-plan.js";
 import { budgetProfiles } from "../budget.js";
 import type { Receipt } from "../../types.js";
 
@@ -34,9 +35,12 @@ export function inspectExecutionPolicy(
     strategy: InspectBudgetStrategy;
     explicitDeep?: boolean;
     nextChecks: () => string[];
+    plan?: TaskPlan;
     raiseBudget?: (limits: typeof deepLimits, reason: string) => boolean;
+    expansionLimit?: typeof deepLimits;
   } = { strategy: "current", nextChecks: () => [] },
 ): DotExecutionPolicy {
+  const ceiling = options.expansionLimit ?? deepLimits;
   const fsm = {
     stage: "init" as InspectStage,
     misses: 0,
@@ -47,6 +51,7 @@ export function inspectExecutionPolicy(
     usedDirectoryFallback: false,
     missingPath: false,
     usedFinalCheck: false,
+    requestedCoverageSummary: false,
     unreadLeads: new Map<string, number>(),
     seenResults: new Set<string>(),
   };
@@ -62,20 +67,20 @@ export function inspectExecutionPolicy(
     const toolPressure = adaptive && remainingTools <= 2;
     const checks = options.nextChecks();
     const fingerprint = checks.join("\n");
-    const canContinue = adaptive && !toolPressure && tokenLimit < deepLimits.tokens && checks.length > 0 &&
+    const canContinue = adaptive && !toolPressure && tokenLimit < ceiling.tokens && checks.length > 0 &&
       fingerprint !== fsm.lastChecks && fsm.misses < 2 && evidenceAvailable && fsm.stage !== "final_text";
     const attemptedUpgrade = canContinue && (pressure || (brief && fsm.stage !== "init"));
-    const upgraded = attemptedUpgrade && options.raiseBudget?.(deepLimits, "pending_evidence_with_next_source");
+    const upgraded = attemptedUpgrade && options.raiseBudget?.(ceiling, "pending_evidence_with_next_source");
     if (upgraded) {
       fsm.expanded = true;
-      evidenceAllowance += deepLimits.tokens - tokenLimit;
-      remainingRequests += Math.max(0, deepLimits.requests - 8);
+      evidenceAllowance += ceiling.tokens - tokenLimit;
+      remainingRequests += Math.max(0, ceiling.requests - budgetProfiles.research.base.requests);
     }
     if (attemptedUpgrade) {
       fsm.lastChecks = fingerprint;
       if (!upgraded) fsm.budgetExpandable = false;
     }
-    fsm.budgetExpandable = tokenLimit < deepLimits.tokens && !(attemptedUpgrade && !upgraded);
+    fsm.budgetExpandable = !upgraded && tokenLimit < ceiling.tokens && !(attemptedUpgrade && !upgraded);
     return { adaptive, evidenceAvailable, evidenceAllowance, remainingRequests, toolPressure };
   }
 
@@ -93,7 +98,7 @@ export function inspectExecutionPolicy(
       fsm.stage = "final_check";
       return { stage: "final_check" as const, lead };
     }
-    if (shouldSummarize) {
+    if (shouldSummarize || fsm.requestedCoverageSummary) {
       fsm.stage = "summarize";
       const reason = state.toolPressure ? "tool_limit_reserve" : fsm.misses >= 2 ? "leads_exhausted"
         : state.remainingRequests <= 2 ? "request_limit_reserve"
@@ -113,6 +118,11 @@ export function inspectExecutionPolicy(
     },
   ) {
     const { stage, lead } = transition;
+    const pending = options.plan?.unfinished.filter(step => step.status !== "blocked")
+      .map(step => step.id + ". " + step.objective) ?? [];
+    const coverageInstruction = pending.length
+      ? "\n仍需查证的目标：\n" + pending.join("\n") + "\n逐项核对。先前有据的主张已保存，可只提交新增主张。"
+      : "";
     if (stage === "final_check" && lead) {
       return {
         phase: "evidence" as const, reason: "read_located_source", tool: "read_repo_lines",
@@ -127,7 +137,7 @@ export function inspectExecutionPolicy(
           ? "只用本轮已经查到的材料，直接回答原问题，给出结论和证据不足之处。现在用普通文本回答。"
           : "查证已结束。直接根据本轮已读证据回答原问题，并用 record_evidence 提交结论。" +
             (state.adaptive ? "逐项写出用户要验证的环节。未核实的调用关系或分支写进 gaps，保留下一步线索。" +
-              (lead ? "如果无法核实，明确说明尚未读到 " + lead[0] + " 附近的实现。" : "") : ""),
+              (lead ? "如果无法核实，明确说明尚未读到 " + lead[0] + " 附近的实现。" : "") : "") + coverageInstruction,
         tool: finalText || (state.adaptive && state.remainingTools === 0) ? undefined : "record_evidence",
         noTools: finalText || (state.adaptive && state.remainingTools === 0),
         reserveToolFor: state.adaptive ? "record_evidence" : undefined,
@@ -148,9 +158,9 @@ export function inspectExecutionPolicy(
     return {
       phase: stage === "evidence" ? "evidence" as const : "locate" as const,
       reserveToolFor: state.adaptive ? "record_evidence" : undefined,
-      instruction: directoryFallback
+      instruction: (directoryFallback
         ? "上一轮搜索未定位到源码。调用 list_repo_files 时省略 prefix，查看当前允许范围的文件，再按文件名确认入口和下游实现。"
-        : options.explicitDeep && state.evidenceAvailable ? "优先核对业务入口与实际消费该字段的函数，避免反复搜索字段定义。既看到调试返回时，再读正常路径的入口、判断和返回。按已知路径分批读取必要的小段，避免读无关的同名实现。" : undefined,
+        : options.explicitDeep && state.evidenceAvailable ? "优先核对业务入口与实际消费该字段的函数，避免反复搜索字段定义。既看到调试返回时，再读正常路径的入口、判断和返回。按已知路径分批读取必要的小段，避免读无关的同名实现。" : "") + coverageInstruction || undefined,
       tokenAllowance,
       tool: directoryFallback ? "list_repo_files"
         : (brief && !fsm.expanded) || (firstLookup && state.adaptive) ? "find_repo_evidence" : undefined,
@@ -213,6 +223,12 @@ export function inspectExecutionPolicy(
         return "连续两次查找都未取得可引用的源码。请提供相关文件名或更具体的关键词，我会从那里继续查证。";
     },
     finishTurn(answer, remainingRequests, remainingTools) {
+      if (options.plan?.stalled || (options.plan && fsm.misses >= 2)) return "end";
+      if (answer.trim() && fsm.stage === "evidence" && hasEvidence() && options.plan && !options.plan.completed &&
+          remainingRequests > 0 && remainingTools > 0 && !fsm.requestedCoverageSummary) {
+        fsm.requestedCoverageSummary = true;
+        return "continue";
+      }
       if (fsm.stage === "summarize" && fsm.budgetExpandable && remainingRequests > 0 && options.strategy === "adaptive" &&
           remainingTools > 2 && hasEvidence() && fsm.misses < 2 && options.nextChecks().length &&
           options.nextChecks().join("\n") !== fsm.lastChecks) return "continue";
@@ -227,6 +243,8 @@ export function inspectExecutionPolicy(
       if (reason === "MODEL_FAILED") {
         const partial = partialReceipt(answer);
         const retry = "模型暂时无法完成源码查证。你可以重试，或指定要查看的文件和行为。";
+        if (options.plan && partial.claims?.length)
+          return { status: "awaiting_user", reason, receipt: { ...partial, gaps: [...partial.gaps, retry] } };
         return {
           status: "awaiting_user", reason,
           receipt: { ...partial, conclusion: answer || retry, gaps: [...partial.gaps, ...(answer ? [retry] : [])] },

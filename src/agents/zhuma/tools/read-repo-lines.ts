@@ -5,6 +5,9 @@ import { id } from "../../../utils.js";
 import { object, string, tool } from "../../../tools/tool.js";
 import { repoFileScope } from "./list-repo-files.js";
 
+// Keep source out of serialized citations, receipts and checkpoints.
+export const citationText = new WeakMap<Citation, string>();
+
 export function readRepoLines(
   git: GitWorkspace,
   repository: Repository,
@@ -37,15 +40,15 @@ export function readRepoLines(
 
 export function citeRead(read: Awaited<ReturnType<GitWorkspace["readLines"]>>, observed: Map<string, Citation>) {
   const { text, ...location } = read;
-  const kind = /(?:^|\/)(?:tests?|__tests__|specs?)(?:\/|$)|(?:\.|_)test\.|(?:^|\/)test_/i.test(location.path)
+  const kind = /(?:^|\/)(?:tests?|__tests__|specs?)(?:\/|$)|[._](?:test|spec)\.|(?:^|\/)test_/i.test(location.path)
     ? "test" : /(?:^|\/)docs\/|\.(?:md|rst|adoc)$/i.test(location.path)
       ? "documentation" : "implementation";
   const existing = [...observed.values()].find((cite) =>
     cite.path === location.path && cite.commitSha === location.commitSha &&
     cite.startLine === location.startLine && cite.endLine === location.endLine &&
     cite.contentDigest === location.contentDigest);
-  if (existing) return { ...existing, text };
-  const citation: Citation = { ...location, evidenceID: id(), kind };
+  const citation: Citation = existing ?? { ...location, evidenceID: id(), kind };
+  citationText.set(citation, text);
   observed.set(citation.evidenceID, citation);
   return { ...citation, text };
 }

@@ -19,6 +19,7 @@ export type RunContext = {
   sourceOnly?: string;
   rememberRepositorySource?: (source: NonNullable<Receipt["repositorySource"]>) => void;
   raiseBudget?: (limits: { tokens: number; requests: number }, reason: string) => boolean;
+  expansionLimit?: { tokens: number; requests: number };
   selectedDraftRunID?: string;
   modelAvailable?: boolean;
   runWorkflow?: <T>(name: string, work: (context: {

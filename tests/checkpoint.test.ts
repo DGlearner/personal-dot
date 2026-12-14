@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { RunCheckpoints, type CheckpointSpec } from "../src/agents/checkpoint.js";
+import { investigationSpec } from "../src/agents/zhuma/checkpoint.js";
 import { Store } from "../src/infra/db.js";
 import type { Run, Task } from "../src/types.js";
 
@@ -35,5 +36,18 @@ test("shared checkpoint ownership, rollback, version and cancellation boundaries
     assert.throws(() => slot.save({ cursor: 9 }), /CHECKPOINT_STALE/);
     signal.abort();
     assert.throws(() => slot.save({ cursor: 10 }), /abort/i);
+  } finally { store.close(); }
+});
+
+test("pre-framework investigation record can still be loaded after an interruption", () => {
+  const store = new Store(":memory:");
+  try {
+    const original: Task = { ...task, dotID: "zhuma", mode: "inspect" };
+    store.saveTask({ ...original, runID: run.id, status: "executing" });
+    store.put("run", { ...run, id: "previous", status: "failed", reason: "RUN_INTERRUPTED" });
+    store.put(investigationSpec.kind, { id: task.id, version: 1, runID: "previous",
+      source: { repositoryID: "repo", commitSha: "sha", readScope: "." }, question: "legacy", nextChecks: [], guide: false });
+    const manager = new RunCheckpoints(store, original, run, new AbortController().signal);
+    assert.equal(manager.open(investigationSpec).load()?.question, "legacy");
   } finally { store.close(); }
 });
