@@ -19,6 +19,7 @@ import type { Collaboration } from "./collaboration.js";
 import { createGroupRun, type GroupRunOptions } from "./group-run.js";
 import { saveRunOutcome } from "./run-outcome.js";
 import { contextBudget, contextDestination, estimateContext, prepareRequestContext, restoreTaskHistory, type SessionContext } from "./session-context.js";
+import { attachHistoryPassages, findHistoryPassages, type HistoryPassage } from "./history-recall.js";
 
 export type StartRunOptions = {
   answer?: string;
@@ -423,6 +424,7 @@ export class DotRuntime {
         taskID: task.id, runID: run.id, model: provider.model, scope: sourceOnly ? "isolated" : policy?.historyScope,
       });
       event("history_restored", stats);
+      let recall: HistoryPassage[] | undefined;
       historyMetrics = {
         history_scope: stats.scope, history_limit: stats.limit, history_messages: stats.messages,
         history_estimated_tokens: stats.estimatedTokens, history_truncated: stats.truncated,
@@ -468,8 +470,17 @@ export class DotRuntime {
             }
           }
           const requestedOutput = plan?.maxTokens ?? 2_048;
-          const requestContext = { ...context, messages: base };
-          estimatedInput = projection.after;
+          const { messages, count, tokens } = attachHistoryPassages(base, recall, extra => {
+            const input = Math.ceil((projection.after + extra) * ledger.inputMultiplier);
+            return projection.after + extra <= projection.limit &&
+              input + requestedOutput <= Math.min(ledger.remainingTokens(), plan?.tokenAllowance ?? Infinity, model.contextWindow) &&
+              cost.allows(input, requestedOutput);
+          }, question);
+          historyMetrics.history_recall_attempted = recall !== undefined;
+          historyMetrics.history_recalled_passages = count;
+          historyMetrics.history_recalled_tokens = tokens;
+          const requestContext = { ...context, messages };
+          estimatedInput = projection.after + tokens;
           const outputRoom = model.contextWindow - Math.ceil(estimatedInput * ledger.inputMultiplier);
           const preflight = ledger.preflight(estimatedInput, Math.min(requestedOutput, outputRoom), plan?.tokenAllowance);
           if (!preflight.ok) {
@@ -487,6 +498,7 @@ export class DotRuntime {
           requestPhase = plan?.phase;
           usage.requests++;
           event("model_requested", { request: usage.requests, estimatedInput, plannedInput, maxTokens,
+            ...(recall !== undefined && { recalledPassages: count, recalledTokens: tokens }),
             phase: plan?.phase, tokenAllowance: plan?.tokenAllowance, reason: plan?.reason, toolCalls: ledger.toolCalls });
           const conversationOptions = directConversation || preferredTool || plan?.noTools || policy?.useDirectModelOptions
             ? directConversationOptions(model) : {};
@@ -610,6 +622,8 @@ export class DotRuntime {
       const plainConversation = directConversation && !task.groupID && !task.collaboration && !sourceOnly &&
         !task.handoffFrom && !execution.repositorySource && currentQuestion === question &&
         Object.values(contextFields).every(value => value === undefined);
+      if (plainConversation && answer && stats.scope === "session" && stats.truncated)
+        recall = findHistoryPassages(answer, this.store.conversationHistoryNewestFirst(task.id, run.id), history, task.prompt);
       // Pi normalizes prompt(string) to a text block array, whereas restored
       // messages contain strings. Keep the wire representation identical.
       if (plainConversation) await loop.prompt({ role: "user", content: currentQuestion, timestamp: Date.now() });
