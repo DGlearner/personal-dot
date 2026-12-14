@@ -11,7 +11,7 @@ test("native frontend modules are served with their content types", async () => 
   const app = createApp({ store, git: new GitWorkspace() });
   try {
     const get = (url: string) => app.inject({ url, headers: { host: "localhost" } });
-    for (const file of ["app.js", "core/state.js", "view/stream.js", "markdown.js", "styles.css"]) {
+    for (const file of ["app.js", "core/state.js", "view/stream.js", "view/task-plan.js", "markdown.js", "styles.css"]) {
       const response = await get("/assets/" + file);
       assert.equal(response.statusCode, 200, file);
       assert.equal(response.headers["content-type"],
@@ -25,6 +25,36 @@ test("native frontend modules are served with their content types", async () => 
     await app.close();
     store.close();
   }
+});
+
+test("replayed plan snapshots replace the existing progress list and preserve its open state", async t => {
+  class Node {
+    children: Node[] = [];
+    textContent = "";
+    open = false;
+    append(child: Node) { this.children.push(child); }
+    replaceChildren(...children: Node[]) { this.children = children; }
+  }
+  const original = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "document", { configurable: true, value: { createElement: () => new Node() } });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "document", original);
+    else Reflect.deleteProperty(globalThis, "document");
+  });
+  const { showPlan } = await import(pathToFileURL(resolve("web/view/task-plan.js")).href);
+  const inserted: Node[] = [];
+  const run = { status: { after: (node: Node) => inserted.push(node) } };
+  showPlan(run, { steps: [{ objective: "读取入口", status: "pending" }] });
+  inserted[0]!.open = true;
+  const latest = { steps: [{ objective: "读取入口", status: "completed" },
+    { objective: "核对测试", status: "blocked", reason: "无测试文件" }] };
+  showPlan(run, latest);
+  showPlan(run, latest);
+  assert.equal(inserted.length, 1);
+  assert.equal(inserted[0]!.open, true);
+  assert.match(inserted[0]!.children[0]!.textContent, /已完成 1\/2.*1 项受阻/);
+  assert.deepEqual(inserted[0]!.children[1]!.children.map(node => node.textContent),
+    ["已完成 · 读取入口", "受阻 · 核对测试（无测试文件）"]);
 });
 
 test("task stream deduplicates replayed events and isolates replies across runs and sessions", async (t) => {
