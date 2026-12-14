@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Usage } from "@earendil-works/pi-ai";
+import { normalizeContext, type Usage } from "@earendil-works/pi-ai";
 import {
   BudgetLedger,
+  RunCost,
   budgetProfiles,
   resolveBudgetProfile,
   TurnBudgetPool,
 } from "../src/agents/budget.js";
 import type { RunUsage } from "../src/types.js";
+import { fixtureModel } from "../src/infra/model.js";
 
 function emptyUsage(): RunUsage {
   return {
@@ -22,6 +24,48 @@ function emptyUsage(): RunUsage {
   };
 }
 
+test("DeepSeek spending is independent of window size, cache hits reduce spend, missing usage is unknown", () => {
+  const model = { ...fixtureModel({} as Parameters<typeof fixtureModel>[0]).model, id: "deepseek-v4-flash",
+    baseUrl: "https://api.deepseek.com", provider: "deepseek" };
+  const at = new Date("2026-12-13T05:00:00Z");
+  const usage = { ...emptyUsage(), source: "provider" as const, input: 10_000, requests: 1, reportedRequests: 1, totalTokens: 10_000 };
+  const cost = new RunCost(model, usage, at, 0.001);
+  assert.equal(cost.allows(100, 300), false);
+  const cold = cost.spentUSD();
+  usage.input = 1000;
+  usage.cacheRead = 9000;
+  assert.ok(cost.spentUSD()! < cold!);
+  assert.equal(cost.allows(100, 300), true);
+  assert.equal(cost.allows(100, 2048), false);
+  assert.equal(usage.totalTokens, 10000);
+  usage.reportedRequests = 0;
+  assert.equal(cost.spentUSD(), undefined);
+  assert.equal(cost.allows(100, 300), false);
+  assert.equal(new RunCost(model, usage, at).allows(100, 300), true);
+  assert.equal(new RunCost({ ...model, id: "unknown" }, usage, at, 1).allows(100, 300), false);
+  assert.equal(new RunCost(fixtureModel({} as Parameters<typeof fixtureModel>[0]).model, usage, at, 1).allows(100, 300), true);
+});
+
+test("parallel group runs reserve tokens before sending and settle only their own usage", () => {
+  const pool = new TurnBudgetPool(6000);
+  const a = new BudgetLedger(budgetProfiles.standard, emptyUsage(), pool);
+  const b = new BudgetLedger(budgetProfiles.standard, emptyUsage(), pool);
+  assert.equal(a.preflight(3000, 1000).ok, true);
+  assert.equal(pool.remaining(), 2000);
+  assert.equal(b.preflight(3000, 1000).ok, false);
+  assert.equal(b.preflight(1000, 1000).ok, true);
+  assert.equal(pool.remaining(), 0);
+  b.releaseReservation();
+  b.releaseReservation();
+  assert.equal(pool.remaining(), 2000);
+  a.commitUsage(modelUsage(2600, 200));
+  assert.equal(pool.remaining(), 3200);
+  assert.equal(b.reserveDirectRequest(2500, 700), true);
+  assert.equal(a.reserveDirectRequest(1000, 500), false);
+  b.commitUsage(modelUsage(1600, 100));
+  assert.equal(pool.remaining(), 1500);
+});
+
 function modelUsage(input: number, output: number, cacheRead = 0): Usage {
   return {
     input,
@@ -32,6 +76,22 @@ function modelUsage(input: number, output: number, cacheRead = 0): Usage {
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
   };
 }
+
+test("workflow calls settle once and release reservations on provider failure", async () => {
+  const pool = new TurnBudgetPool(1000);
+  const fixture = fixtureModel({ mode: "review" } as Parameters<typeof fixtureModel>[0]);
+  const provider = pool.workflowProvider(fixture);
+  const context = normalizeContext({ messages: [] });
+  const call = provider.streamFn(provider.model, context, { maxTokens: 900 });
+  assert.equal(pool.remaining(), 100);
+  const stream = await call;
+  await stream.result();
+  assert.equal(pool.remaining(), 980);
+  const failed = pool.workflowProvider({ ...fixture, streamFn: () => { throw new Error("cancelled"); } });
+  await assert.rejects(async () => failed.streamFn(failed.model, context, { maxTokens: 900 }), /cancelled/);
+  assert.equal(pool.remaining(), 980);
+  await assert.rejects(async () => provider.streamFn(provider.model, context, { maxTokens: 990 }), /BUDGET_EXHAUSTED/);
+});
 
 test("resolveBudgetProfile maps Dots and group coordinator roles declaratively", () => {
   assert.equal(resolveBudgetProfile("light", { mode: "chat" }).name, "light");

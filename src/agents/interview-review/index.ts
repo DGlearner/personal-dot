@@ -140,13 +140,13 @@ export const interviewReview: DotDefinition = {
       executionMode: task.handoffFrom ? "task" : "conversation",
       policy: {
         history: { messages: 12, tokens: 3_500 },
-        contextInputLimit: 5_500,
-        fitInputToBudget: true,
+        calibrateInput: true,
         preserveToolResults: ["read_interview_memory", "search_memory"],
-        failure: (reason) => reason === "BUDGET_EXHAUSTED" ? {
+        failure: (reason, _answer, detail) => reason === "BUDGET_EXHAUSTED" ? {
           status: "failed", reason,
           receipt: { runID: run.id, citations: [], gaps: [],
-            conclusion: readReferences.size
+            conclusion: detail === "cost_budget" ? "后续分析的费用无法确认或可能超过本轮费用限额，已暂停。"
+              : readReferences.size
               ? "本轮已查到面经，但分析达到用量上限。可以点开下方记录，或指定一个问题组继续。"
               : "本轮达到用量上限。可以指定一份面经或一个问题组继续。",
             ...(readReferences.size ? { reviewMemoryReferences: [...readReferences.values()] } : {}),

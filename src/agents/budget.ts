@@ -1,5 +1,7 @@
 import type { Usage } from "@earendil-works/pi-ai";
-import { recordModelUsage } from "../infra/model.js";
+import { recordModelUsage, type PiModel } from "../infra/model.js";
+import { estimateDeepSeekCost, isDeepSeekModel } from "../infra/deepseek-pricing.js";
+import { estimateContext } from "./session-context.js";
 import type { RunUsage, Task } from "../types.js";
 import { digest } from "../utils.js";
 
@@ -44,20 +46,60 @@ export const budgetProfiles: Record<BudgetProfileName, BudgetProfile> = {
 
 export const defaultGroupTurnTokenPool = 64_000;
 
+export type RunBudgets = { researchMaxTokens?: number; deepSeekMaxUSD?: number };
+
+/** Use the tariff at run start. Charge past calls by reported usage, plan new input as a cache miss. */
+export class RunCost {
+  constructor(
+    private readonly model: PiModel["model"],
+    private readonly usage: RunUsage,
+    private readonly startedAt: Date,
+    readonly limitUSD?: number,
+  ) {}
+
+  spentUSD() {
+    if (this.usage.requests === 0) return 0;
+    if (this.usage.reportedRequests !== this.usage.requests) return;
+    return estimateDeepSeekCost(this.model, this.usage, this.startedAt)?.cost.total;
+  }
+
+  allows(input: number, output: number) {
+    if (this.limitUSD === undefined || !isDeepSeekModel(this.model)) return true;
+    const spent = this.spentUSD();
+    const next = estimateDeepSeekCost(this.model, { input, output, cacheRead: 0, cacheWrite: 0 }, this.startedAt);
+    return spent !== undefined && !!next && spent + next.cost.total <= this.limitUSD;
+  }
+}
+
+export function configuredRunBudgets(env: NodeJS.ProcessEnv = process.env): RunBudgets {
+  const tokens = env.PERSONAL_DOT_RESEARCH_MAX_TOKENS?.trim();
+  const usd = env.PERSONAL_DOT_DEEPSEEK_RUN_USD?.trim();
+  if (tokens && (!Number.isSafeInteger(Number(tokens)) || Number(tokens) < budgetProfiles.research.base.tokens ||
+      Number(tokens) > 96_000)) throw new Error("RESEARCH_MAX_TOKENS_INVALID");
+  if (usd && (!Number.isFinite(Number(usd)) || Number(usd) <= 0)) throw new Error("DEEPSEEK_RUN_USD_INVALID");
+  return { ...(tokens && { researchMaxTokens: Number(tokens) }), ...(usd && { deepSeekMaxUSD: Number(usd) }) };
+}
+
 export function resolveBudgetProfile(
   dotProfile: BudgetProfileName | undefined,
   task: Pick<Task, "groupID" | "mode" | "collaboration">,
   sourceOnly?: string,
+  budgets: RunBudgets = {},
 ): BudgetProfile {
   if (task.groupID && task.mode !== "inspect" && !task.collaboration && !sourceOnly) {
     return budgetProfiles.coordinator;
   }
-  return budgetProfiles[dotProfile ?? "standard"];
+  const profile = budgetProfiles[dotProfile ?? "standard"];
+  if (profile.name === "research" && profile.expandableTo && budgets.researchMaxTokens &&
+      !task.groupID && !task.collaboration)
+    return { ...profile, expandableTo: { ...profile.expandableTo, tokens: budgets.researchMaxTokens } };
+  return profile;
 }
 
 /** Shared token budget pool across a root group turn and its delegated peer runs. */
 export class TurnBudgetPool {
   private spentTokens = 0;
+  private reservedTokens = 0;
 
   constructor(public readonly maxTokens: number) {}
 
@@ -65,12 +107,46 @@ export class TurnBudgetPool {
     if (delta > 0) this.spentTokens += delta;
   }
 
+  reserve(tokens: number) {
+    if (!Number.isSafeInteger(tokens) || tokens <= 0 || tokens > this.remaining()) return;
+    this.reservedTokens += tokens;
+    let open = true;
+    return () => {
+      if (!open) return;
+      open = false;
+      this.reservedTokens -= tokens;
+    };
+  }
+
   remaining() {
-    return Math.max(0, this.maxTokens - this.spentTokens);
+    return Math.max(0, this.maxTokens - this.spentTokens - this.reservedTokens);
   }
 
   exceeded() {
     return this.spentTokens > this.maxTokens;
+  }
+
+  // Batch workflows account for their own RunUsage outside the Pi loop.
+  // Meter only the shared pool here, using the stream's existing result promise.
+  workflowProvider(provider: PiModel): PiModel {
+    return { ...provider, streamFn: async (model, context, options) => {
+      const release = this.reserve(estimateContext(context.messages) + (options?.maxTokens ?? 2048));
+      if (!release) throw new Error("BUDGET_EXHAUSTED");
+      try {
+        const stream = await provider.streamFn(model, context, options);
+        void stream.result().then(message => {
+          const usage: RunUsage = { source: "provider", requests: 1, reportedRequests: 0,
+            input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 };
+          recordModelUsage(usage, message.usage);
+          this.charge(usage.totalTokens);
+          release();
+        }, release);
+        return stream;
+      } catch (error) {
+        release();
+        throw error;
+      }
+    } };
   }
 }
 
@@ -86,6 +162,24 @@ export type PreflightResult =
 
 /** Tracks per-run request, tool, and token budgets with preflight calibration and optional turn pooling. */
 export class BudgetLedger {
+  // Each run drives one sequential Pi loop. Peer runs have separate ledgers.
+  private release?: () => void;
+
+  private reserve(tokens: number) {
+    if (!this.turnPool) return true;
+    if (this.release) return false;
+    this.release = this.turnPool.reserve(tokens);
+    return !!this.release;
+  }
+
+  releaseReservation() {
+    this.release?.();
+    this.release = undefined;
+  }
+
+  reserveDirectRequest(estimatedInput: number, maxTokens: number) {
+    return this.canDirectRequest(estimatedInput, maxTokens) && this.reserve(estimatedInput + maxTokens);
+  }
   limits: BudgetLimits;
   toolCalls = 0;
   inputMultiplier = 1;
@@ -132,21 +226,7 @@ export class BudgetLedger {
     return true;
   }
 
-  contextInputTarget(contextLimit: number, fitInputToBudget?: boolean, policyInputLimit?: number) {
-    const remaining = this.remainingTokens();
-    const budgetTarget =
-      fitInputToBudget && this.usage.requests < this.limits.requests && remaining >= 256
-        ? Math.min(contextLimit, Math.max(0, Math.floor((remaining - 1_024) / this.inputMultiplier)))
-        : contextLimit;
-    return Math.min(budgetTarget, policyInputLimit ?? contextLimit);
-  }
-
-  stageInputTarget(tokenAllowance: number) {
-    const available = Math.min(this.remainingTokens(), tokenAllowance);
-    if (available < 256) return undefined;
-    return Math.max(0, Math.floor((available - 512) / this.inputMultiplier));
-  }
-
+  // Accept or decline the actual projection. Run and stage limits never rewrite messages.
   preflight(estimatedInput: number, requestedOutput: number, tokenAllowance?: number): PreflightResult {
     const remaining = this.remainingTokens();
     const available = Math.min(remaining, tokenAllowance ?? remaining);
@@ -164,10 +244,13 @@ export class BudgetLedger {
         this.usage.requests >= this.limits.requests ? ("request_limit" as const) : ("token_preflight" as const);
       return { ok: false, reason, detail, plannedInput, maxTokens };
     }
+    if (!this.reserve(plannedInput + maxTokens))
+      return { ok: false, reason: "token_preflight", plannedInput, maxTokens };
     return { ok: true, plannedInput, maxTokens };
   }
 
   commitUsage(messageUsage: Usage, options?: { calibrate?: boolean; estimatedInput?: number }) {
+    this.releaseReservation();
     const beforeTotal = this.usage.totalTokens;
     recordModelUsage(this.usage, messageUsage);
     this.turnPool?.charge(Math.max(0, this.usage.totalTokens - beforeTotal));

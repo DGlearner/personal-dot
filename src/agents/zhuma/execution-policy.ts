@@ -174,10 +174,9 @@ export function inspectExecutionPolicy(
     allowPeerConsultation: !brief,
     useLatestQuestion: true,
     carryPreviousGaps: keepHistory,
-    fitInputToBudget: true,
+    calibrateInput: true,
     useDirectModelOptions: requiresEvidence && options.strategy === "adaptive",
     preserveToolResults: requiresEvidence ? ["find_repo_evidence", "read_repo_lines"] : undefined,
-    contextInputLimit: options.explicitDeep ? 3_600 : undefined,
     request({ remainingTokens, remainingRequests, remainingTools, plannedInput, tokenLimit }) {
       if (!requiresEvidence) return {};
       const firstLookup = fsm.stage === "init";
@@ -253,6 +252,7 @@ export function inspectExecutionPolicy(
       const gap = reason === "RUN_TIMEOUT" ? "已达到查证运行时限。"
         : reason === "CONTEXT_LIMIT" ? "已达到上下文容量上限。"
         : reason === "TOOL_BUDGET_EXHAUSTED" ? "已达到本轮工具调用限制。"
+        : reason === "BUDGET_EXHAUSTED" && detail === "cost_budget" ? "下一次查证可能超出本轮费用限额。"
         : reason === "BUDGET_EXHAUSTED" ? detail === "phase_budget"
           ? "当前查证阶段的剩余额度不足以发起下一次请求。" : "已达到本轮模型用量预算。" : undefined;
       if (!gap) return;

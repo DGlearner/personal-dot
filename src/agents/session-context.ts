@@ -26,7 +26,8 @@ export function estimateContext(messages: AgentMessage[]) {
 }
 
 export function contextBudget(contextWindow: number) {
-  return Math.max(512, Math.floor(Math.min(contextWindow * 0.72, contextWindow - 4096, 20_000)));
+  const reserve = Math.min(4096, Math.ceil(contextWindow / 2));
+  return Math.max(0, Math.floor(Math.min(contextWindow * 0.72, contextWindow - reserve, 20_000)));
 }
 
 export function restoreConversation(
@@ -67,15 +68,54 @@ export function restoreConversation(
   return history.reverse();
 }
 
+/** Project the unmodified Pi transcript once. Stage guidance is ephemeral, never a history boundary. */
+export function prepareRequestContext(messages: Message[], options: {
+  inputLimit: number;
+  inputMultiplier: number;
+  instruction?: string;
+  preserveToolResults?: readonly string[];
+}) {
+  const instruction: Message | undefined = options.instruction
+    ? { role: "user", timestamp: Date.now(), content: options.instruction } : undefined;
+  const overhead = instruction ? estimateMessageTokens(instruction) : 0;
+  const limit = Math.floor(options.inputLimit / Math.max(1, options.inputMultiplier));
+  const projected = compactContext(messages, Math.max(0, limit - overhead), options.preserveToolResults);
+  const history = projected.messages as Message[];
+  return {
+    messages: instruction ? [...history, instruction] : history,
+    before: projected.before + overhead,
+    after: projected.after + overhead,
+    limit,
+    droppedHistory: messages.length - history.length,
+    protectedErrors: history.filter(m => m.role === "toolResult" && m.isError).length,
+  };
+}
+
 export function compactContext(messages: AgentMessage[], limit: number, preserveToolResults: readonly string[] = []) {
   const before = estimateContext(messages);
   if (before <= limit) return { messages, before, after: before };
-  const retained = [...messages];
+  // Evict complete historical exchanges before editing active evidence. The
+  // runtime passes the transcript without any synthetic stage instructions.
   let after = before;
-  const resultIndices = messages.flatMap((message, index) =>
-    message.role === "toolResult" ? [index] : []);
+  let boundary = 0;
+  const lastUserIndex = messages.findLastIndex(m => m.role === "user");
+  for (let i = 0; i < lastUserIndex; i++) {
+    const message = messages[i]!;
+    if (message.role !== "system") after -= estimateContext([message]);
+    if (messages[i + 1]?.role === "user") {
+      boundary = i + 1;
+      if (after <= limit) break;
+    }
+  }
+  const original = messages.filter((m, i) => m.role === "system" || i >= boundary);
+  if (after <= limit) return { messages: original, before, after };
+  const retained = [...original];
+  // A successful call to the same tool may concern a different argument. Keep
+  // current-run failures verbatim until Pi ends the run, including validation errors.
+  const resultIndices = original.flatMap((message, index) =>
+    message.role === "toolResult" && !message.isError ? [index] : []);
   const preserved = resultIndices.filter((index) => {
-    const message = messages[index]!;
+    const message = original[index]!;
     return message.role === "toolResult" && preserveToolResults.includes(message.toolName);
   });
   const background = resultIndices.filter((index) => !preserved.includes(index));
@@ -87,35 +127,35 @@ export function compactContext(messages: AgentMessage[], limit: number, preserve
       for (const index of indices) {
         const message = retained[index]!;
         if (message.role !== "toolResult") continue;
-        const content = message.content.map((part) => {
+        const source = original[index]!;
+        if (source.role !== "toolResult") continue;
+        const content = source.content.map((part) => {
           if (part.type !== "text" || part.text.length <= excerpt) return part;
-          const half = Math.floor(excerpt / 2);
-          const kept = excerpt > 0 && preserved.includes(index) ? shortenEvidence(part.text, excerpt) : undefined;
-          const text = kept && kept.length < part.text.length ? kept : (half
-            ? part.text.slice(0, half) + "\n[中间工具输出已压缩]\n" + part.text.slice(-half)
-            : "[工具输出已压缩，需要时重新查证]");
-          return { ...part, text };
+          const text = shortenOutput(part.text, excerpt, preserved.includes(index));
+          return text.length < part.text.length ? { ...part, text } : part;
         });
-        retained[index] = { ...message, content };
-        after = estimateContext(retained);
+        const next = { ...message, content };
+        const saving = estimateMessageTokens(message) - estimateMessageTokens(next);
+        if (saving <= 0) continue;
+        retained[index] = next;
+        after -= saving;
         if (after <= limit) return { messages: retained, before, after };
       }
     }
   }
-  // Fallback: drop oldest historical messages before the latest user message if context still exceeds limit.
-  const lastUserIndex = retained.findLastIndex((message) => message.role === "user");
-  if (lastUserIndex > 0) {
-    const trimmed: AgentMessage[] = [];
-    for (let i = 0; i < retained.length; i++) {
-      if (i < lastUserIndex && retained[i]!.role !== "system") continue;
-      trimmed.push(retained[i]!);
-    }
-    const trimmedTokens = estimateContext(trimmed);
-    if (trimmedTokens < after) {
-      return { messages: trimmed, before, after: trimmedTokens };
-    }
-  }
   return { messages: retained, before, after };
+}
+
+function shortenOutput(text: string, excerpt: number, evidence: boolean) {
+  if (!excerpt) return "[工具输出已压缩，需要时重新查证]";
+  const shortened = evidence && shortenEvidence(text, excerpt);
+  if (shortened) return shortened;
+  if (/^\s*[\[{]/.test(text)) {
+    // A generic preview is explicitly incomplete. Never emit a broken JSON object.
+    return JSON.stringify({ truncated: true, preview: text.slice(0, Math.floor(excerpt * 0.8)) });
+  }
+  const half = Math.floor(excerpt / 2);
+  return text.slice(0, half) + "\n[中间工具输出已压缩]\n" + text.slice(-half);
 }
 
 function shortenEvidence(text: string, maxChars: number) {
@@ -124,11 +164,14 @@ function shortenEvidence(text: string, maxChars: number) {
     const entries: { evidenceID: string; text: string }[] = Array.isArray(value?.evidence) ? value.evidence : [value];
     if (!entries.length || !entries.every((entry) => typeof entry?.evidenceID === "string" && typeof entry.text === "string"))
       return;
-    const perEntry = Math.floor(maxChars / entries.length);
-    const shortened = entries.map((entry) => ({
-      ...entry,
-      text: entry.text.length > perEntry ? entry.text.slice(0, perEntry) + "\n[片段已缩短]" : entry.text,
-    }));
+    const shortened = entries.map(entry => {
+      const available = Math.floor(maxChars / entries.length) - JSON.stringify({ ...entry, text: "", truncated: true }).length;
+      if (entry.text.length <= available) return entry;
+      const half = Math.max(0, Math.floor((available - 20) / 2));
+      return { ...entry, truncated: true, text: half
+        ? entry.text.slice(0, half) + "\n[中间省略，可按行重读]\n" + entry.text.slice(-half)
+        : "[可按行重读]" };
+    });
     return JSON.stringify(Array.isArray(value.evidence) ? { ...value, evidence: shortened } : shortened[0]);
   } catch {
     return;

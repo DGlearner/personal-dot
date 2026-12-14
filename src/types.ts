@@ -262,6 +262,7 @@ export type ReviewMemory = ReviewCandidate & {
 };
 export type RunUsage = {
   source: "provider" | "fixture";
+  estimatedUSD?: number;
   requests: number;
   reportedRequests: number;
   input: number;

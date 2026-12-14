@@ -2,6 +2,7 @@ import Fastify from "fastify";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DotRuntime } from "./agents/runtime.js";
+import { configuredRunBudgets, type RunBudgets } from "./agents/budget.js";
 import { registerAssistantRoutes } from "./http/assistants.js";
 import { registerMemoryRoutes } from "./http/memories.js";
 import { registerObservabilityRoutes } from "./http/observability.js";
@@ -37,6 +38,7 @@ export function createApp(options: {
   dotModels?: ReadonlyMap<string, PiModel>;
   tracing?: RunTracing;
   langfuseReader?: LangfuseReader;
+  budgets?: RunBudgets;
 }) {
   const { store, git, model } = options;
   const app = Fastify({ bodyLimit: 160_000, logger: false });
@@ -47,6 +49,7 @@ export function createApp(options: {
     model,
     options.dotModels,
     options.tracing,
+    options.budgets,
   );
   const operation = createOperation(store);
   let releaseRuntime: (() => void) | undefined;
@@ -171,6 +174,7 @@ if (
     store,
     git: new GitWorkspace(),
     model: configuredModel(),
+    budgets: configuredRunBudgets(),
     dotModels: configuredDotModels(),
     tracing: configuredTracing(),
     langfuseReader: langfuse && new LangfuseReader(langfuse),

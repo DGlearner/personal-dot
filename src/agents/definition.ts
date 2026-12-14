@@ -80,10 +80,9 @@ export type DotExecutionPolicy = {
   allowPeerConsultation?: boolean;
   useLatestQuestion?: boolean;
   carryPreviousGaps?: boolean;
-  fitInputToBudget?: boolean;
+  calibrateInput?: boolean;
   useDirectModelOptions?: boolean;
   preserveToolResults?: readonly string[];
-  contextInputLimit?: number;
   request?: (state: {
     remainingTokens: number; remainingRequests: number; remainingTools: number; plannedInput: number; tokenLimit: number;
   }) => {
@@ -102,7 +101,7 @@ export type DotExecutionPolicy = {
   observeTool?: (name: string, result: unknown, isError: boolean) => string | undefined;
   finishTurn?: (answer: string, remainingRequests: number, remainingTools: number) => "end" | "continue" | undefined;
   acceptsText?: (usedSpecializedTool: boolean) => boolean;
-  failure?: (reason: string, answer: string, detail?: "phase_budget") => RunOutcome | undefined;
+  failure?: (reason: string, answer: string, detail?: "phase_budget" | "cost_budget") => RunOutcome | undefined;
 };
 
 export type DotDefinition = {

@@ -12,13 +12,13 @@ import type { ChatGroup, CustomDot, DotSettings, Operation, Receipt, Repository,
 import { digest, id, now } from "../utils.js";
 import { askUser } from "../tools/ask-user.js";
 import { searchMemory } from "../tools/search-memory.js";
-import { BudgetLedger, defaultGroupTurnTokenPool, resolveBudgetProfile, TurnBudgetPool } from "./budget.js";
+import { BudgetLedger, defaultGroupTurnTokenPool, resolveBudgetProfile, RunCost, TurnBudgetPool, type RunBudgets } from "./budget.js";
 import { awaitingInput, type DotDefinition, type PreparedDot } from "./definition.js";
 import { dots } from "./index.js";
 import type { Collaboration } from "./collaboration.js";
 import { createGroupRun, type GroupRunOptions } from "./group-run.js";
 import { saveRunOutcome } from "./run-outcome.js";
-import { compactContext, contextBudget, contextDestination, estimateContext, restoreConversation, type SessionContext } from "./session-context.js";
+import { contextBudget, contextDestination, estimateContext, prepareRequestContext, restoreConversation, type SessionContext } from "./session-context.js";
 
 export type StartRunOptions = {
   answer?: string;
@@ -41,6 +41,7 @@ export class DotRuntime {
     private provider?: PiModel,
     private dotModels: ReadonlyMap<string, PiModel> = new Map(),
     private tracing?: RunTracing,
+    private budgets: RunBudgets = {},
   ) {}
 
   private modelFor(task: Task) {
@@ -100,7 +101,7 @@ export class DotRuntime {
     if (this.store.hasUnknownOperation(task.id)) throw new Error("OPERATION_UNKNOWN");
     const liveModel = this.modelFor(task);
     const provider = liveModel ?? fixtureModel(task.mode === "review" && answer ? { ...task, prompt: answer } : task);
-    const profile = resolveBudgetProfile(dot.budgetProfile, task, sourceOnly);
+    const profile = resolveBudgetProfile(dot.budgetProfile, task, sourceOnly, this.budgets);
     const run: Run = {
       id: id(),
       taskID: task.id,
@@ -179,7 +180,7 @@ export class DotRuntime {
     mentions?: GroupRunOptions,
   ) {
     const signal = controller.signal;
-    const profile = resolveBudgetProfile(dot.budgetProfile, task, sourceOnly);
+    const profile = resolveBudgetProfile(dot.budgetProfile, task, sourceOnly, this.budgets);
     let answerText = "";
     let pending: string | undefined;
     let failure: string | undefined;
@@ -200,7 +201,8 @@ export class DotRuntime {
       budgetPool: task.groupID ? new TurnBudgetPool(Math.max(profile.base.tokens, defaultGroupTurnTokenPool)) : undefined,
     };
     const ledger = new BudgetLedger(profile, usage, scope.budgetPool);
-    let failureDetail: "phase_budget" | undefined;
+    const cost = new RunCost(provider.model, usage, new Date(run.createdAt), this.budgets.deepSeekMaxUSD);
+    let failureDetail: "phase_budget" | "cost_budget" | undefined;
     let reservedTool: string | undefined;
     let modelRequest: { request?: number; phase?: string; estimated_input?: number } = {};
     const event = (type: string, data: unknown) => {
@@ -212,10 +214,21 @@ export class DotRuntime {
         };
         modelRequest = { request, phase: phase ?? "agent", estimated_input: estimatedInput };
       }
-      if (type === "context_compacted") {
-        const { before, after, limit } = data as { before: number; after: number; limit: number };
-        span.addEvent(type, { before, after, limit });
+      if (type === "context_compacted" || type === "context_blocked") {
+        const { before, after, limit, request, phase, droppedHistory, protectedErrors } = data as {
+          before: number; after: number; limit: number; request: number; phase: string; droppedHistory: number; protectedErrors: number;
+        };
+        span.addEvent(type, { before, after, limit, request, phase, droppedHistory, protectedErrors });
       }
+    };
+    const checkCost = (plannedInput: number, maxTokens: number, phase: string) => {
+      if (cost.allows(plannedInput, maxTokens)) return;
+      failureDetail = "cost_budget";
+      failure = "BUDGET_EXHAUSTED";
+      event("budget_stop", { phase, reason: "cost_preflight", detail: failureDetail,
+        plannedInput, maxTokens, requests: usage.requests, totalTokens: usage.totalTokens,
+        estimatedUSD: cost.spentUSD(), limitUSD: cost.limitUSD });
+      throw new Error(failure);
     };
     const step = <T>(name: string, work: () => Promise<T>) =>
       this.tracing ? this.tracing.step(name, work) : work();
@@ -237,9 +250,10 @@ export class DotRuntime {
     const checkpoints = new RunCheckpoints(this.store, task, run, signal);
     let taskPlan: TaskPlan | undefined;
     const saveOutcome = (status: TaskStatus, receipt: Receipt, reason?: string, commit?: () => void, emitAssistant?: boolean) => {
+      const estimatedUSD = live && usage.requests ? cost.spentUSD() : undefined;
       return saveRunOutcome({
         store: this.store, dot, task, run, status, receipt, reason, emitAssistant,
-        usage,
+        usage: estimatedUSD === undefined ? usage : { ...usage, estimatedUSD },
         commit: () => { commit?.(); checkpoints.finish(); },
         budget: ledger.limits, toolCalls: ledger.toolCalls, searchedReviewMemories,
         verifiedSource: groupRun.verifiedSource, verifiedHandoff: groupRun.verifiedHandoff,
@@ -320,6 +334,7 @@ export class DotRuntime {
             run.repositorySource = source;
           }
           : undefined,
+        expansionLimit: profile.expandableTo,
         raiseBudget: (limits, reason) => {
           const allowed = !task.groupID && !task.collaboration && !collaboration && !signal.aborted;
           if (!ledger.expand(limits, allowed)) return false;
@@ -330,29 +345,35 @@ export class DotRuntime {
         modelAvailable: live,
         runWorkflow: async (name, work, limits = ledger.limits) => {
           transition("executing");
-          return await step(name, () => work({ provider: live ? provider : undefined, signal, usage,
-            contextLimit: contextBudget(provider.model.contextWindow), tracing,
-            canRequest: (reserve) => ledger.canRequest(limits, reserve) }));
+          const workflowProvider = live ? scope.budgetPool?.workflowProvider(provider) ?? provider : undefined;
+          return await step(name, () => work({ provider: workflowProvider, signal, usage,
+            contextLimit: contextBudget(provider.model.contextWindow), tracing, checkCost,
+            canRequest: (reserve) => failureDetail !== "cost_budget" && ledger.canRequest(limits, reserve) }));
         },
         step,
         requestModel: live ? async (context, options) => {
           signal.throwIfAborted();
           const estimatedInput = estimateContext(context.messages);
-          if (!ledger.canDirectRequest(estimatedInput, options.maxTokens))
+          checkCost(estimatedInput, options.maxTokens, options.phase);
+          if (!ledger.reserveDirectRequest(estimatedInput, options.maxTokens))
             throw new Error("BUDGET_EXHAUSTED");
           const request = ++usage.requests;
           const { phase, maxTokens } = options;
           event("model_requested", { request, phase, estimatedInput, maxTokens });
           const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(options.timeoutMs)]);
-          const stream = await provider.streamFn(provider.model, context, {
-            signal: requestSignal, maxTokens, ...directConversationOptions(provider.model),
-          });
-          const message = await stream.result();
-          ledger.commitUsage(message.usage);
-          const { input, output, cacheRead, cacheWrite } = message.usage;
-          event("model_usage", { request, phase, estimatedInput, input, output, cacheRead, cacheWrite });
-          requestSignal.throwIfAborted();
-          return message;
+          try {
+            const stream = await provider.streamFn(provider.model, context, {
+              signal: requestSignal, maxTokens, ...directConversationOptions(provider.model),
+            });
+            const message = await stream.result();
+            ledger.commitUsage(message.usage);
+            const { input, output, cacheRead, cacheWrite } = message.usage;
+            event("model_usage", { request, phase, estimatedInput, input, output, cacheRead, cacheWrite });
+            requestSignal.throwIfAborted();
+            return message;
+          } finally {
+            ledger.releaseReservation();
+          }
         } : undefined,
         store: this.store,
         git: this.git,
@@ -379,7 +400,6 @@ export class DotRuntime {
       let usedSpecializedTool = false;
       let stoppedForLength = false;
       const limit = contextBudget(provider.model.contextWindow);
-      let lastCompaction = 0;
       const customDot = task.customDotID
         ? this.store.require<CustomDot>("custom_dot", task.customDotID)
         : undefined;
@@ -420,44 +440,34 @@ export class DotRuntime {
             (task.collaboration ? "\n" + (task.collaboration.from === "user" ? "这是用户在群聊中直接点名发给你的消息。只回答与你职责相关的部分。" : "这是另一位 Dot 发来的定向问题。") + "把结论、代码或面经出处和缺口放在答复开头，尽量用 600 字以内回答。查源码时优先搜索具体符号，按命中行号读取小片段。用 ask_user 返回澄清问题。面试预测和真实面经要明确区分。" : ""),
         },
         toolExecution: "sequential",
-        transformContext: async (messages) => {
-          const target = ledger.contextInputTarget(limit, policy?.fitInputToBudget, policy?.contextInputLimit);
-          const compacted = compactContext(messages, target, policy?.preserveToolResults);
-          if (compacted.after > limit) {
-            failure = "CONTEXT_LIMIT";
-            throw new Error(failure);
-          }
-          if (compacted.after < compacted.before && compacted.before - compacted.after !== lastCompaction) {
-            lastCompaction = compacted.before - compacted.after;
-            event("context_compacted", { before: compacted.before, after: compacted.after, limit: target });
-          }
-          return compacted.messages;
-        },
         streamFn: (model, context, options) => {
           signal.throwIfAborted();
           const plan = policy?.request?.({
             remainingTokens: ledger.remainingTokens(),
             remainingRequests: ledger.remainingRequests(),
             remainingTools: ledger.remainingTools(),
-            plannedInput: estimateContext(context.messages) * ledger.inputMultiplier,
+            plannedInput: Math.min(limit, Math.ceil(estimateContext(context.messages) * ledger.inputMultiplier)),
             tokenLimit: ledger.limits.tokens,
           });
-          let requestContext = plan?.instruction ? {
-            ...context,
-            messages: [...context.messages, { role: "user" as const, timestamp: Date.now(), content: plan.instruction }],
-          } : context;
-          if (plan?.tokenAllowance !== undefined) {
-            const stageInputLimit = ledger.stageInputTarget(plan.tokenAllowance);
-            if (stageInputLimit !== undefined) {
-              const compacted = compactContext(requestContext.messages, stageInputLimit, policy?.preserveToolResults);
-              if (compacted.after < compacted.before) {
-                event("context_compacted", { before: compacted.before, after: compacted.after, limit: stageInputLimit });
-                requestContext = { ...requestContext, messages: compacted.messages as typeof context.messages };
-              }
+          const { messages: base, ...projection } = prepareRequestContext(context.messages, {
+            inputLimit: limit, inputMultiplier: ledger.inputMultiplier, instruction: plan?.instruction,
+            preserveToolResults: policy?.preserveToolResults,
+          });
+          if (projection.before > projection.limit) {
+            const blocked = projection.after > projection.limit;
+            event(blocked ? "context_blocked" : "context_compacted", {
+              ...projection, request: usage.requests + 1, phase: plan?.phase ?? "agent", reason: "context_window",
+            });
+            if (blocked) {
+              failure = "CONTEXT_LIMIT";
+              throw new Error(failure);
             }
           }
-          estimatedInput = estimateContext(requestContext.messages);
-          const preflight = ledger.preflight(estimatedInput, plan?.maxTokens ?? 2_048, plan?.tokenAllowance);
+          const requestedOutput = plan?.maxTokens ?? 2_048;
+          const requestContext = { ...context, messages: base };
+          estimatedInput = projection.after;
+          const outputRoom = model.contextWindow - Math.ceil(estimatedInput * ledger.inputMultiplier);
+          const preflight = ledger.preflight(estimatedInput, Math.min(requestedOutput, outputRoom), plan?.tokenAllowance);
           if (!preflight.ok) {
             failure = "BUDGET_EXHAUSTED";
             failureDetail = preflight.detail;
@@ -467,6 +477,7 @@ export class DotRuntime {
             throw new Error(failure);
           }
           const { plannedInput, maxTokens } = preflight;
+          checkCost(plannedInput, maxTokens, plan?.phase ?? "agent");
           const preferredTool = plan?.tool;
           reservedTool = plan?.reserveToolFor;
           requestPhase = plan?.phase;
@@ -532,9 +543,10 @@ export class DotRuntime {
           const { input, output, cacheRead, cacheWrite, totalTokens } = item.message.usage;
           const syntheticError = item.message.stopReason === "error" &&
             input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0 && totalTokens === 0;
-          if (!syntheticError) {
+          if (syntheticError) ledger.releaseReservation();
+          else {
             const { exceeded } = ledger.commitUsage(item.message.usage, {
-              calibrate: policy?.fitInputToBudget,
+              calibrate: policy?.calibrateInput,
               estimatedInput,
             });
             event("model_usage", { request: usage.requests, phase: requestPhase, estimatedInput, input, output, cacheRead, cacheWrite });
@@ -619,13 +631,19 @@ export class DotRuntime {
         : error instanceof Error && /^[A-Z_]{3,64}$/.test(error.message)
           ? error.message
           : "RUN_FAILED";
+      if (!prepared && reason === "BUDGET_EXHAUSTED") {
+        const gap = failureDetail === "cost_budget" ? "下一次请求的费用无法确认或可能超过本轮费用限额。" : "本轮模型用量预算不足。";
+        return await finish("awaiting_user", { runID: run.id, conclusion: gap, citations: [], gaps: [gap] }, reason);
+      }
       const outcome = prepared?.policy?.failure?.(reason, answerText, failureDetail);
       if (outcome) return await finish(outcome.status, outcome.receipt, outcome.reason, outcome.commit);
       return await finish(
         reason === "RUN_CANCELLED" ? "cancelled" : "failed",
         {
           runID: run.id,
-          conclusion: reason === "MODEL_OUTPUT_LIMIT" ? "模型达到输出上限，未能生成回复。"
+          conclusion: failureDetail === "cost_budget" ? "下一次请求的费用无法确认或可能超过本轮费用限额，已暂停。"
+            : reason === "CONTEXT_LIMIT" ? "保留当前问题和工具错误后仍超过上下文容量，请缩短输入或拆分任务。"
+            : reason === "MODEL_OUTPUT_LIMIT" ? "模型达到输出上限，未能生成回复。"
             : reason === "MODEL_EMPTY_REPLY" ? "模型没有返回有效回复，请重试。"
             : "本轮未完成。",
           citations: [],
@@ -635,6 +653,7 @@ export class DotRuntime {
         reason,
       );
     } finally {
+      ledger.releaseReservation();
       clearTimeout(runTimer);
       if (groupRun.parallelReplies && !parallelAwaited) await groupRun.parallelReplies;
       cleanup?.();
