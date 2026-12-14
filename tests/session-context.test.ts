@@ -7,13 +7,260 @@ import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import { demoRepo } from "../scripts/demo-repo.js";
+import { scriptedModel } from "../scripts/eval/support.js";
 import { Store } from "../src/infra/db.js";
+import { estimateContext, restoreConversation, restoreSessionHistory } from "../src/agents/session-context.js";
 import { GitWorkspace } from "../src/infra/git.js";
 import { fixtureModel } from "../src/infra/model.js";
 import { localInspectRoute } from "../src/agents/zhuma/lookup-intent.js";
 import { namedProjectOverviews } from "../src/agents/zhuma/project-overview.js";
 import { createApp } from "../src/server.js";
 import type { Run, Task } from "../src/types.js";
+
+for (const mode of ["chat", "inspect", "review", "resume"] as const) {
+  test(mode + " recovers the same 50 short exchanges across runs without a message-count cutoff", async () => {
+    const store = new Store(":memory:");
+    const task: Task = { id: "thread", mode, dotID: mode === "inspect" ? "zhuma" : mode,
+      prompt: "这是第一份资料 FIRST-LIST", createdAt: new Date().toISOString(), status: "completed",
+      repositoryID: null, baseCommitSha: null, allowedPaths: [], worktreePath: null, writeAuthorized: false };
+    store.saveTask(task);
+    const expected = [];
+    for (let i = 0; i < 50; i++) {
+      const answer = i ? "问题 " + i : undefined;
+      store.event(task.id, "old-" + i, "run_started", { answer });
+      store.event(task.id, "old-" + i, "run_stopped", { status: "completed",
+        receipt: { conclusion: "回答 " + i, gaps: ["PRIVATE-GAP"] } });
+      expected.push(answer ?? task.prompt, "回答 " + i);
+    }
+    store.event("other", "unrelated", "run_started", { answer: "PRIVATE-OTHER" });
+    store.event(task.id, "failed", "run_stopped", { status: "failed", receipt: { conclusion: "PRIVATE-FAILURE" } });
+    store.event(task.id, "retry", "run_started", { answer: "PRIVATE-REVALIDATE", revalidate: true });
+    const calls: unknown[][] = [];
+    const model = scriptedModel(context => {
+      if (JSON.stringify(context.messages[0]).includes("给用户问题分类"))
+        return [{ type: "text", text: "conversation" }];
+      calls.push(context.messages.filter(m => m.role !== "system").map(m =>
+        typeof m.content === "string" ? m.content : m.content[0]?.type === "text" ? m.content[0].text : undefined));
+      return [{ type: "text", text: "收到" }];
+    });
+    const app = createApp({ store, git: new GitWorkspace(), model });
+    try {
+      const answer = "第一份资料是什么？";
+      const response = await app.inject({ method: "POST", url: "/api/tasks/thread/runs",
+        payload: { answer }, headers: { host: "localhost", "idempotency-key": "long-session" } });
+      assert.equal(response.statusCode, 202);
+      for (let i = 0; i < 150 && store.task(task.id).receipt?.runID !== response.json().id; i++) await delay(10);
+      assert.equal(store.task(task.id).status, "completed");
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]!.length, 101);
+      assert.deepEqual(calls[0], [...expected, answer]);
+      const restored = store.events(task.id, 0).find(e => e.type === "history_restored")?.data;
+      assert.equal(restored.scope, "session");
+      assert.equal(restored.messages, 100);
+      assert.equal(restored.truncated, false);
+      assert.doesNotMatch(JSON.stringify(restored), /FIRST-LIST|回答|PRIVATE/);
+    } finally {
+      await app.close();
+      store.close();
+    }
+  });
+
+  test(mode + " plain follow-up appends to the previous prompt without injecting unrelated drafts", async () => {
+    const store = new Store(":memory:");
+    const task: Task = { id: "prefix", createdAt: new Date().toISOString(), mode,
+      dotID: mode === "inspect" ? "zhuma" : mode, prompt: "什么是缓存击穿？",
+      repositoryID: null, baseCommitSha: null, allowedPaths: [], worktreePath: null, status: "created", writeAuthorized: false };
+    store.saveTask(task);
+    const fixture = fixtureModel(task);
+    const calls: { role: string; content: unknown }[][] = [];
+    const app = createApp({ store, git: new GitWorkspace(), model: {
+      ...fixture, streamFn(m, context, options) {
+        if (options?.maxTokens !== 32) calls.push(context.messages.map(({ role, content }) => ({ role, content })));
+        return fixture.streamFn(m, context, options);
+      },
+    } });
+    const ask = async (answer?: string) => {
+      const response = await app.inject({ method: "POST", url: "/api/tasks/prefix/runs",
+        payload: { answer }, headers: { host: "localhost", "idempotency-key": "prefix-" + calls.length } });
+      assert.equal(response.statusCode, 202);
+      for (let i = 0; i < 150 && store.task(task.id).receipt?.runID !== response.json().id; i++) await delay(10);
+      assert.equal(store.task(task.id).status, "completed");
+    };
+    try {
+      await ask();
+      await ask("刚才说的原因是什么？");
+      assert.equal(calls.length, 2);
+      assert.deepEqual(calls[1]!.slice(0, calls[0]!.length), calls[0]);
+      if (mode !== "review") return;
+      store.event(task.id, "synthetic-draft", "run_stopped", { status: "completed", receipt: {
+        runID: "synthetic-draft", conclusion: "整理好了", review: { draftID: "synthetic-draft",
+          summaryTitle: "PRIVATE-TITLE", summaryMarkdown: "PRIVATE-BODY" },
+      } });
+      await ask("如何避免并发回源？");
+      assert.doesNotMatch(JSON.stringify(calls[2]), /PRIVATE-|synthetic-draft/);
+      await ask("待处理的草稿都叫什么名字？");
+      assert.deepEqual(calls[3]![0], calls[0]![0]);
+      const tail = JSON.stringify(calls[3]!.at(-1));
+      assert.match(tail, /PRIVATE-TITLE/);
+      assert.match(tail, /synthetic-draft/);
+      assert.doesNotMatch(tail, /PRIVATE-BODY/);
+    } finally {
+      await app.close();
+      store.close();
+    }
+  });
+}
+
+for (const mode of ["inspect", "resume"] as const) {
+  test(mode + " keeps plain follow-ups append-only when unrelated project data is attached", async () => {
+    const store = new Store(":memory:");
+    const task: Task = { id: "attached", mode, dotID: mode === "inspect" ? "zhuma" : mode,
+      prompt: "之前的问题", createdAt: new Date().toISOString(), status: "completed",
+      repositoryID: null, baseCommitSha: null, allowedPaths: [], worktreePath: null, writeAuthorized: false };
+    if (mode === "inspect") {
+      store.put("repository", { id: "repo", name: "Demo", path: "synthetic", defaultRef: "HEAD" });
+      task.repositoryID = "repo";
+      task.baseCommitSha = "f".repeat(40);
+    } else task.resumeInput = { target: "PRIVATE-TARGET", contribution: "PRIVATE-CONTRIBUTION" };
+    store.saveTask(task);
+    store.event(task.id, "old", "run_stopped", { status: "completed", receipt: { conclusion: "之前的回答" } });
+    const prompts: string[][] = [];
+    const model = scriptedModel(context => {
+      if (JSON.stringify(context.messages[0]).includes("给用户问题分类"))
+        return [{ type: "text", text: "conversation" }];
+      prompts.push(context.messages.map(({ role, content }) => JSON.stringify([role, content])));
+      return [{ type: "text", text: "收到" }];
+    });
+    const app = createApp({ store, git: new GitWorkspace(), model });
+    try {
+      for (const answer of ["什么是缓存击穿？", "能举个生活中的例子吗？"]) {
+        const response = await app.inject({ method: "POST", url: "/api/tasks/attached/runs",
+          payload: { answer }, headers: { host: "localhost", "idempotency-key": "attached-" + prompts.length } });
+        assert.equal(response.statusCode, 202);
+        for (let i = 0; i < 150 && store.task(task.id).receipt?.runID !== response.json().id; i++) await delay(10);
+        assert.equal(store.task(task.id).status, "completed");
+        assert.equal(prompts.at(-1)?.at(-1), JSON.stringify(["user", answer]));
+      }
+      assert.equal(prompts.length, 2);
+      assert.deepEqual(prompts[1]!.slice(0, -2), prompts[0]);
+      assert.doesNotMatch(JSON.stringify(prompts), /PRIVATE-|f{40}/);
+    } finally { await app.close(); store.close(); }
+  });
+}
+
+test("history stops reading when full, drops orphan answers and never opens an isolated session", () => {
+  const model = { ...fixtureModel({ mode: "chat" } as Task).model, contextWindow: 32_768 };
+  let reads = 0;
+  function* newestFirst() {
+    for (const [role, text] of [
+      ["assistant", "最新结论"], ["user", "最新问题"],
+      ["assistant", "不能单独留下的回答"], ["user", "旧问题".repeat(20_000)],
+    ] as const) {
+      reads++;
+      yield { role, text, timestamp: 5 - reads };
+    }
+    throw new Error("history scanned beyond the first oversized exchange");
+  }
+  assert.deepEqual(restoreSessionHistory(newestFirst(), model, "isolated").messages, []);
+  assert.equal(reads, 0);
+  const result = restoreSessionHistory(newestFirst(), model);
+  assert.equal(reads, 4);
+  assert.deepEqual(result.messages.map(m => m.role), ["user", "assistant"]);
+  assert.doesNotMatch(JSON.stringify(result.messages), /不能单独/);
+  assert.equal(result.stats.truncated, true);
+  assert.equal(result.stats.omittedEarlier, true);
+  assert.equal(result.stats.estimatedTokens, estimateContext(result.messages));
+  assert.ok(result.stats.estimatedTokens <= result.stats.limit);
+});
+
+test("an older question too large to admit does not trigger useless excerpts in retained answers", () => {
+  const model = { ...fixtureModel({ mode: "chat" } as Task).model, contextWindow: 32_768 };
+  const entries = [
+    { role: "assistant" as const, sequence: 6, timestamp: 6, text: "最新答复".repeat(3200) },
+    { role: "user" as const, sequence: 5, timestamp: 5, text: "最新提问" },
+    { role: "assistant" as const, sequence: 4, timestamp: 4, text: "保留细节".repeat(1500) },
+    { role: "user" as const, sequence: 3, timestamp: 3, text: "前一个提问" },
+    { role: "assistant" as const, sequence: 2, timestamp: 2, text: "最早回答" },
+    { role: "user" as const, sequence: 1, timestamp: 1, text: "过长内容".repeat(20_000) },
+  ];
+  const result = restoreSessionHistory(entries, model);
+  assert.equal(result.messages.length, 4);
+  assert.equal(result.stats.excerptedReplies, 0);
+  assert.deepEqual(result.messages[1]?.content, [{ type: "text", text: entries[2]!.text }]);
+  assert.equal(result.stats.omittedEarlier, true);
+});
+
+test("reference context shares the history reader but reserves space for active evidence", () => {
+  const model = { ...fixtureModel({ mode: "inspect" } as Task).model, contextWindow: 32_768 };
+  const entries = [
+    { role: "assistant" as const, text: "开头" + "大段资料".repeat(2000) + "保留结论", timestamp: 2 },
+    { role: "user" as const, text: "需要核实哪个常量？", timestamp: 1 },
+  ];
+  const session = restoreSessionHistory(entries, model);
+  const reference = restoreSessionHistory(entries, model, "reference");
+  assert.equal(session.stats.truncated, false);
+  assert.equal(reference.stats.truncated, true);
+  assert.ok(reference.stats.limit < session.stats.limit);
+  assert.ok(estimateContext(reference.messages) <= reference.stats.limit);
+  assert.match(JSON.stringify(reference.messages), /哪个常量.*开头.*中段已截断.*保留结论/);
+});
+
+test("only under pressure, older long answers become stable excerpts across runs without editing storage", () => {
+  const store = new Store(":memory:");
+  const model = { ...fixtureModel({ mode: "chat" } as Task).model, contextWindow: 32_768 };
+  const task: Task = { id: "pressure", mode: "chat", dotID: "chat", prompt: "首轮资料 " + "模拟清单".repeat(250),
+    createdAt: new Date().toISOString(), status: "completed", repositoryID: null, worktreePath: null,
+    baseCommitSha: null, allowedPaths: [], writeAuthorized: false };
+  const reply = (i: number) => "答复开头 " + i + " " + "长回答".repeat(330) + "中间细节 " + i + " " +
+    "长回答".repeat(330) + "答复结论 " + i;
+  const addTurn = (i: number) => {
+    store.event(task.id, "r" + i, "run_started", { answer: i > 1 ? "询问 " + i : undefined });
+    store.event(task.id, "r" + i, "run_stopped", { status: "completed", receipt: { conclusion: reply(i) } });
+  };
+  try {
+    store.saveTask(task);
+    for (let i = 1; i <= 16; i++) addTurn(i);
+    const load = () => restoreSessionHistory(store.conversationHistoryNewestFirst(task.id, "current"), model, "session",
+      store.previousHistoryWindow(task.id));
+    const full = load();
+    assert.equal(full.stats.truncated, false);
+    assert.equal(full.messages.length, 32);
+    for (let i = 17; i <= 19; i++) addTurn(i);
+    const pressured = load();
+    assert.equal(pressured.messages.length, 38);
+    assert.equal(pressured.messages[0]?.content, task.prompt);
+    assert.equal(pressured.stats.truncated, true);
+    assert.equal(pressured.stats.omittedEarlier, false);
+    assert.ok(pressured.stats.excerptedReplies > 0);
+    assert.ok(pressured.stats.estimatedTokens <= pressured.stats.limit);
+    const oldest = JSON.stringify(pressured.messages[1]);
+    assert.match(oldest, /答复开头 1 .*中段已截断.*答复结论 1/);
+    assert.doesNotMatch(oldest, /中间细节/);
+    assert.deepEqual(pressured.messages.at(-1)?.content, [{ type: "text", text: reply(19) }]);
+    assert.equal(store.completedReceipt(task.id, "r1")?.conclusion, reply(1));
+    store.event(task.id, "current", "history_restored", pressured.stats);
+    store.event(task.id, "isolated", "history_restored", { scope: "isolated", limit: 0 });
+    addTurn(20);
+    const next = load();
+    assert.equal(next.messages.length, 40);
+    assert.deepEqual(next.messages.slice(0, -2), pressured.messages);
+    assert.equal(store.previousHistoryWindow("other"), undefined);
+  } finally { store.close(); }
+});
+
+test("history keeps the latest question and the conclusion of an oversized answer within budget", () => {
+  const model = fixtureModel({ mode: "review" } as Task).model;
+  const history = [
+    { role: "user" as const, text: "哪些问题尚未解决？", timestamp: 1 },
+    { role: "assistant" as const, text: "已查过入口。" + "依据资料".repeat(5000) + "还需确认重试。", timestamp: 2 },
+  ];
+  const restored = restoreConversation(history, model, 500);
+  assert.deepEqual(restored.map(m => m.role), ["user", "assistant"]);
+  assert.ok(estimateContext(restored) <= 500);
+  assert.match(JSON.stringify(restored), /已查过入口.*中段已截断.*还需确认重试/);
+  assert.deepEqual(restoreConversation(history.slice(1), model, 500), []);
+  assert.deepEqual(restoreConversation(history, model, 0), []);
+});
 
 test("only catalog and factual overview questions are handled locally", () => {
   assert.equal(localInspectRoute("你能识别哪些项目？"), "catalog");

@@ -18,7 +18,7 @@ import { dots } from "./index.js";
 import type { Collaboration } from "./collaboration.js";
 import { createGroupRun, type GroupRunOptions } from "./group-run.js";
 import { saveRunOutcome } from "./run-outcome.js";
-import { contextBudget, contextDestination, estimateContext, prepareRequestContext, restoreConversation, type SessionContext } from "./session-context.js";
+import { contextBudget, contextDestination, estimateContext, prepareRequestContext, restoreTaskHistory, type SessionContext } from "./session-context.js";
 
 export type StartRunOptions = {
   answer?: string;
@@ -205,6 +205,7 @@ export class DotRuntime {
     let failureDetail: "phase_budget" | "cost_budget" | undefined;
     let reservedTool: string | undefined;
     let modelRequest: { request?: number; phase?: string; estimated_input?: number } = {};
+    let historyMetrics: Record<string, string | number | boolean> = {};
     const event = (type: string, data: unknown) => {
       this.store.event(task.id, run.id, type, data);
       if (!span) return;
@@ -234,7 +235,7 @@ export class DotRuntime {
       this.tracing ? this.tracing.step(name, work) : work();
     const tracing = this.tracing;
     const lockedProvider = live ? provider : null;
-    if (tracing) provider = tracing.model(provider, signal, () => modelRequest);
+    if (tracing) provider = tracing.model(provider, signal, () => ({ ...modelRequest, ...historyMetrics }));
     let currentStatus: TaskStatus = "planning";
     const transition = (status: TaskStatus) => {
       if (status === currentStatus) return;
@@ -406,12 +407,6 @@ export class DotRuntime {
       const directConversation = execution.executionMode === undefined
         ? task.mode === "chat"
         : execution.executionMode === "conversation";
-      const historyPolicy = policy?.history;
-      const history = sourceOnly || historyPolicy?.messages === 0 ? [] : restoreConversation(
-        historyPolicy ? this.store.conversationHistory(task.id, run.id).slice(-historyPolicy.messages)
-          : this.store.conversationHistory(task.id, run.id),
-        provider.model, historyPolicy?.tokens ?? Math.floor(limit / 2),
-      );
       let estimatedInput = 0;
       let requestPhase: "locate" | "evidence" | "summary" | undefined;
       const tools = [...sharedTools, ...execution.tools];
@@ -424,6 +419,15 @@ export class DotRuntime {
           repositorySource: execution.repositorySource,
         });
       }
+      const { messages: history, stats } = restoreTaskHistory(this.store, {
+        taskID: task.id, runID: run.id, model: provider.model, scope: sourceOnly ? "isolated" : policy?.historyScope,
+      });
+      event("history_restored", stats);
+      historyMetrics = {
+        history_scope: stats.scope, history_limit: stats.limit, history_messages: stats.messages,
+        history_estimated_tokens: stats.estimatedTokens, history_truncated: stats.truncated,
+        history_excerpted_replies: stats.excerptedReplies, history_omitted_earlier: stats.omittedEarlier,
+      };
       const loop = new Agent({
         sessionId: task.id,
         initialState: {
@@ -602,11 +606,14 @@ export class DotRuntime {
       };
       // Plain conversation history is restored as user text. Send the same
       // representation on the original turn so follow-ups can reuse its prefix.
-      const { question: currentQuestion, commit, ...contextFields } = promptData;
-      const plainReview = task.mode === "review" && directConversation && !task.groupID && !sourceOnly &&
-        !commit && currentQuestion === question &&
+      const { question: currentQuestion, commit: _commit, ...contextFields } = promptData;
+      const plainConversation = directConversation && !task.groupID && !task.collaboration && !sourceOnly &&
+        !task.handoffFrom && !execution.repositorySource && currentQuestion === question &&
         Object.values(contextFields).every(value => value === undefined);
-      await loop.prompt(plainReview ? currentQuestion : JSON.stringify(sourceOnly
+      // Pi normalizes prompt(string) to a text block array, whereas restored
+      // messages contain strings. Keep the wire representation identical.
+      if (plainConversation) await loop.prompt({ role: "user", content: currentQuestion, timestamp: Date.now() });
+      else await loop.prompt(JSON.stringify(sourceOnly
         ? { question: answer, commit: execution.repositorySource?.commitSha ?? task.baseCommitSha, readScope: sourceOnly }
         : promptData));
       signal.throwIfAborted();

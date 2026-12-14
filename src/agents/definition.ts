@@ -7,6 +7,7 @@ import type { PiModel } from "../infra/model.js";
 import type { BudgetProfileName } from "./budget.js";
 import type { RunCheckpoints } from "./checkpoint.js";
 import type { TaskPlan } from "./task-plan.js";
+import type { HistoryScope } from "./session-context.js";
 
 export type WorkflowToolTracing = { tool: (tool: AgentTool<any>) => AgentTool<any> };
 
@@ -75,7 +76,8 @@ export type PreparedDot = {
 };
 
 export type DotExecutionPolicy = {
-  history?: { messages: number; tokens: number };
+  /** Describe whether prior conversation is relevant. The shared context manager owns sizing. */
+  historyScope?: HistoryScope;
   useMemory?: boolean;
   allowPeerConsultation?: boolean;
   useLatestQuestion?: boolean;

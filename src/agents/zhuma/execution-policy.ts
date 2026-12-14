@@ -169,7 +169,7 @@ export function inspectExecutionPolicy(
   }
 
   return {
-    history: keepHistory ? { messages: 4, tokens: 1_500 } : { messages: 0, tokens: 0 },
+    historyScope: !keepHistory ? "isolated" : requiresEvidence ? "reference" : "session",
     useMemory: !brief,
     allowPeerConsultation: !brief,
     useLatestQuestion: true,

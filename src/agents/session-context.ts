@@ -1,6 +1,7 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Message } from "@earendil-works/pi-ai";
 import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
+import type { ConversationEntry, Store } from "../infra/db.js";
 import type { PiModel } from "../infra/model.js";
 import { digest } from "../utils.js";
 
@@ -30,15 +31,53 @@ export function contextBudget(contextWindow: number) {
   return Math.max(0, Math.floor(Math.min(contextWindow * 0.72, contextWindow - reserve, 20_000)));
 }
 
+export type HistoryScope = "session" | "reference" | "isolated";
+
+export function restoreTaskHistory(store: Store, options: {
+  taskID: string; runID: string; model: PiModel["model"]; scope?: HistoryScope;
+}) {
+  const { taskID, runID, model, scope = "session" } = options;
+  const previous = scope === "session" ? store.previousHistoryWindow(taskID) : undefined;
+  return restoreSessionHistory(store.conversationHistoryNewestFirst(taskID, runID), model, scope, previous);
+}
+
+/** One policy for every Dot. A reference resolves a follow-up alongside new evidence. */
+export function restoreSessionHistory(
+  newestFirst: Iterable<ConversationEntry>,
+  model: PiModel["model"],
+  scope: HistoryScope = "session",
+  previous?: { limit: number; excerptThrough: number },
+) {
+  const share = Math.floor(contextBudget(model.contextWindow) / 2);
+  const limit = scope === "isolated" ? 0 : scope === "reference" ? Math.min(share, 1_500) : share;
+  const boundary = scope === "session" ? (previous?.limit === limit ? previous.excerptThrough : 0) : undefined;
+  const { messages, truncated, omittedEarlier, excerptedReplies, excerptThrough } = readHistory(newestFirst, model, limit, boundary);
+  return { messages, stats: { scope, limit, messages: messages.length, estimatedTokens: estimateContext(messages),
+    truncated: truncated || excerptedReplies > 0, omittedEarlier, excerptedReplies, excerptThrough } };
+}
+
+/** Chronological array adapter for callers that already have the complete history. */
 export function restoreConversation(
-  entries: readonly { role: "user" | "assistant"; text: string; timestamp: number }[],
+  entries: readonly ConversationEntry[],
   model: PiModel["model"],
   limit: number,
 ): Message[] {
+  function* newestFirst() {
+    for (let i = entries.length - 1; i >= 0; i--) yield entries[i]!;
+  }
+  return readHistory(newestFirst(), model, limit).messages;
+}
+
+function readHistory(newestFirst: Iterable<ConversationEntry>, model: PiModel["model"], limit: number,
+  excerptThrough?: number) {
   const history: Message[] = [];
-  let remaining = limit;
-  for (const { role, text, timestamp } of [...entries].reverse()) {
-    const message: Message = role === "user"
+  const excerpts = new Set<number>();
+  const candidates: { index: number; entry: ConversationEntry }[] = [];
+  const result = (messages: Message[], truncated: boolean, omittedEarlier = false) => ({
+    messages, truncated, omittedEarlier, excerptedReplies: excerpts.size, excerptThrough: excerpts.size ? excerptThrough : undefined,
+  });
+  if (limit <= 0) return result([], false);
+  const build = ({ role, text, timestamp }: ConversationEntry): Message => role === "user"
       ? { role, timestamp, content: text }
       : {
           role, timestamp, api: model.api, provider: model.provider, model: model.id,
@@ -49,23 +88,75 @@ export function restoreConversation(
             cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
           },
         };
+  let remaining = limit;
+  const preview = (index: number, entry: ConversationEntry) => {
+    const text = entry.text.slice(0, 140) + "\n[历史回答中段已截断]\n" + entry.text.slice(-140);
+    const shorter = build({ ...entry, text });
+    return { index, shorter, saving: estimateMessageTokens(history[index]!) - estimateMessageTokens(shorter) };
+  };
+  const apply = ({ index, shorter, saving }: ReturnType<typeof preview>) => {
+    remaining += saving;
+    history[index] = shorter;
+    excerpts.add(index);
+  };
+  let truncated = false;
+  let latest: ConversationEntry | undefined;
+  let question: ConversationEntry | undefined;
+  for (const entry of newestFirst) {
+    latest ??= entry;
+    if (entry.role === "user") question ??= entry;
+    // An oversized latest answer needs its own question for the fallback below.
+    if (truncated) break;
+    const message = build(entry);
+    const index = history.push(message) - 1;
     remaining -= estimateMessageTokens(message);
-    if (remaining < 0) {
-      if (!history.length && limit > 0) {
-        const charBudget = Math.max(80, Math.floor(limit * 2));
-        const excerpt = text.length > charBudget ? text.slice(0, charBudget) + "\n[历史消息已截断]" : text;
-        const truncated: Message = role === "user"
-          ? { role, timestamp, content: excerpt }
-          : { ...message, content: [{ type: "text", text: excerpt }] };
-        if (estimateMessageTokens(truncated) <= limit) history.push(truncated);
-      }
-      break;
+    // Reuse the previous cut while the tail grows. Move it only under pressure
+    // and only across older long answers, never the latest exchange or user text.
+    if (excerptThrough !== undefined && question && entry.role === "assistant" &&
+        entry.sequence !== undefined && entry.text.length > 1_024) {
+      if (entry.sequence <= excerptThrough) apply(preview(index, entry));
+      else if (remaining < limit / 2) candidates.push({ index, entry });
     }
-    history.push(message);
+    if (remaining < 0 && candidates.length) {
+      // Avoid disturbing the retained prefix when even all possible savings
+      // cannot make room for an older message (e.g. a large transcript).
+      const previews = candidates.map(candidate => preview(candidate.index, candidate.entry));
+      if (previews.reduce((sum, item) => sum + item.saving, 0) >= -remaining) {
+        excerptThrough = candidates[0]!.entry.sequence;
+        for (const item of previews) apply(item);
+      }
+      candidates.length = 0;
+    }
+    if (remaining < 0) {
+      history.pop();
+      excerpts.delete(index);
+      truncated = true;
+      if (question || history.length) break;
+      continue;
+    }
   }
   // Start the restored prefix at a user message after dropping older turns.
-  while (history.at(-1)?.role === "assistant") history.pop();
-  return history.reverse();
+  while (history.at(-1)?.role === "assistant") {
+    history.pop();
+    excerpts.delete(history.length);
+  }
+  if (history.length || !question) return result(history.reverse(), truncated, truncated && history.length > 0);
+
+  // A long final answer can otherwise evict its own question and leave no context.
+  const fit = (entry: ConversationEntry, budget: number) => {
+    const full = build(entry);
+    if (estimateMessageTokens(full) <= budget) return full;
+    for (let n = Math.min(entry.text.length >> 1, Math.floor(budget * 2)); n >= 4; n = Math.floor(n * 0.7)) {
+      const text = entry.text.slice(0, n) + "\n[历史消息中段已截断]\n" + entry.text.slice(-n);
+      const clipped = build({ ...entry, text });
+      if (estimateMessageTokens(clipped) <= budget) return clipped;
+    }
+  };
+  const answer = latest?.role === "assistant" ? latest : undefined;
+  const user = fit(question, answer ? Math.floor(limit / 2) : limit) ?? fit(question, limit);
+  if (!user) return result([], truncated);
+  const reply = answer && fit(answer, limit - estimateMessageTokens(user));
+  return result(reply ? [user, reply] : [user], truncated);
 }
 
 /** Project the unmodified Pi transcript once. Stage guidance is ephemeral, never a history boundary. */

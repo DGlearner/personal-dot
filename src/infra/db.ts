@@ -9,6 +9,7 @@ import { reviewDraftKey } from "../agents/interview-review/memory.js";
 const operationRetentionMs = 7 * 24 * 60 * 60 * 1000;
 const operationPruneBatch = 200;
 export const taskEventPageSize = 200;
+export type ConversationEntry = { role: "user" | "assistant"; text: string; timestamp: number; sequence?: number };
 
 export class Store {
   readonly db: DatabaseSync;
@@ -283,30 +284,45 @@ export class Store {
     }));
   }
 
-  conversationHistory(taskID: string, runID: string) {
-    const rows = this.db.prepare(
-      "SELECT data FROM timeline WHERE task = ? AND json_extract(data, '$.runID') != ? " +
-      "AND json_extract(data, '$.type') IN ('run_started','run_stopped') ORDER BY seq DESC LIMIT 24",
-    ).all(taskID, runID);
-    if (!rows.length) return [];
-    const task = this.task(taskID);
-    const history: { role: "user" | "assistant"; text: string; timestamp: number }[] = [];
-    if (rows.length < 24)
-      history.push({ role: "user", text: task.prompt, timestamp: Date.parse(task.createdAt) });
-    for (const row of rows.reverse()) {
-      const { type, data, createdAt } = JSON.parse(String(row.data));
-      if (data.revalidate) continue;
-      const text = type === "run_started" ? data.answer
-        : data.status === "completed" ? data.receipt?.conclusion : undefined;
-      if (typeof text === "string" && text.trim()) {
-        history.push({
-          role: type === "run_started" ? "user" : "assistant",
-          text,
-          timestamp: Date.parse(createdAt),
-        });
-      }
+  previousHistoryWindow(taskID: string) {
+    const row = this.db.prepare(`
+      SELECT json_extract(data, '$.data.limit') AS capacity, json_extract(data, '$.data.excerptThrough') AS boundary
+      FROM timeline WHERE task = ? AND json_extract(data, '$.type') = 'history_restored'
+        AND json_extract(data, '$.data.scope') = 'session'
+      ORDER BY seq DESC LIMIT 1
+    `).get(taskID);
+    if (typeof row?.capacity === "number" && typeof row.boundary === "number")
+      return { limit: row.capacity, excerptThrough: row.boundary };
+  }
+
+  // SQLite merges two ordered timeline_task_type_seq scans. Stop the cursor as
+  // soon as the consumer has enough context, without loading full receipts.
+  *conversationHistoryNewestFirst(taskID: string, runID: string): Generator<ConversationEntry> {
+    const rows = this.db.prepare(`
+      SELECT seq, 'user' AS role, json_extract(data, '$.createdAt') AS createdAt,
+             json_extract(data, '$.data.answer') AS text
+      FROM timeline WHERE task = ? AND json_extract(data, '$.type') = 'run_started'
+        AND json_extract(data, '$.runID') != ? AND NOT coalesce(json_extract(data, '$.data.revalidate'), 0)
+      UNION ALL
+      SELECT seq, 'assistant' AS role, json_extract(data, '$.createdAt') AS createdAt,
+             json_extract(data, '$.data.receipt.conclusion') AS text
+      FROM timeline WHERE task = ? AND json_extract(data, '$.type') = 'run_stopped'
+        AND json_extract(data, '$.runID') != ? AND NOT coalesce(json_extract(data, '$.data.revalidate'), 0)
+        AND json_extract(data, '$.data.status') = 'completed'
+      ORDER BY seq DESC
+    `).iterate(taskID, runID, taskID, runID);
+    let hasHistory = false;
+    for (const { role, text, createdAt, seq } of rows) {
+      hasHistory = true;
+      if (typeof text === "string" && text.trim())
+        yield { role: role === "user" ? "user" : "assistant", text, timestamp: Date.parse(String(createdAt)), sequence: Number(seq) };
     }
-    return history;
+    // Initial runs carry the question on the task. Older stores may only
+    // contain a completion, and a brand new run has no prior question.
+    if (hasHistory) {
+      const task = this.task(taskID);
+      yield { role: "user", text: task.prompt, timestamp: Date.parse(task.createdAt) };
+    }
   }
 
   reviewCandidates(taskID?: string): ReviewCandidate[] {
