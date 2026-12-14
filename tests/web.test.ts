@@ -11,7 +11,7 @@ test("native frontend modules are served with their content types", async () => 
   const app = createApp({ store, git: new GitWorkspace() });
   try {
     const get = (url: string) => app.inject({ url, headers: { host: "localhost" } });
-    for (const file of ["app.js", "core/state.js", "view/stream.js", "view/task-plan.js", "markdown.js", "styles.css"]) {
+    for (const file of ["app.js", "core/state.js", "core/theme.js", "view/stream.js", "view/task-plan.js", "markdown.js", "styles.css", "observability.css"]) {
       const response = await get("/assets/" + file);
       assert.equal(response.statusCode, 200, file);
       assert.equal(response.headers["content-type"],

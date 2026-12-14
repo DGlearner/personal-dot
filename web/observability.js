@@ -1,5 +1,9 @@
 import { api } from "./core/api.js";
+import { bindThemeToggle, initTheme } from "./core/theme.js";
 import { failed, summarizeRuns } from "./observability-stats.js";
+
+initTheme();
+bindThemeToggle(document.querySelector("#theme-toggle"));
 
 const list = document.querySelector("#runs");
 const template = document.querySelector("#run-template");
