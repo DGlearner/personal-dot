@@ -26,13 +26,20 @@ function groupTimeline(store: Store, taskID: string, runID: string) {
   `).all(taskID, runID);
 }
 
+function scopeOf(value: unknown) {
+  if (value === undefined || value === "daily") return "daily" as const;
+  if (value === "evaluation") return "evaluation" as const;
+  throw new Error("INVALID_INPUT");
+}
+
 export function registerObservabilityRoutes(app: FastifyInstance, store: Store, reader?: LangfuseReader) {
-  app.get<{ Querystring: { days?: string } }>("/api/observability/dashboard", async (request, reply) => {
+  app.get<{ Querystring: { days?: string; scope?: string } }>("/api/observability/dashboard", async (request, reply) => {
     reply.header("Cache-Control", "no-store");
     const days = dashboardWindows.find((value) => String(value) === (request.query.days ?? "7"));
     if (!days) throw new Error("INVALID_INPUT");
     const end = Date.now();
-    const dashboard = reader ? await reader.dashboard(days) : {
+    const scope = scopeOf(request.query.scope);
+    const dashboard = reader ? await reader.dashboard(days, scope) : {
       window: { days, from: new Date(end - days * 86_400_000).toISOString(), to: new Date(end).toISOString() },
       runs: [], observations: [], truncated: false, rootsTruncated: false, childrenTruncated: false,
     };
@@ -44,11 +51,11 @@ export function registerObservabilityRoutes(app: FastifyInstance, store: Store, 
       return taskCache.get(taskID);
     };
     const resolveOwner = (item: (typeof dashboard.runs)[number]) => {
-      const task = item.taskID ? getTask(item.taskID) : undefined;
+      const task = scope === "daily" && item.taskID ? getTask(item.taskID) : undefined;
       return task ? { ...item, dotID: task.customDotID ?? task.dotID, groupID: item.groupID ?? task.groupID } : item;
     };
     return {
-      configured: !!reader,
+      configured: !!reader, scope,
       ...dashboard,
       runs: dashboard.runs.map(resolveOwner),
       observations: dashboard.observations.map(resolveOwner),
@@ -56,9 +63,10 @@ export function registerObservabilityRoutes(app: FastifyInstance, store: Store, 
       groupNames: Object.fromEntries(names<ChatGroup>("chat_group")),
     };
   });
-  app.get("/api/observability/runs", async (_request, reply) => {
+  app.get<{ Querystring: { scope?: string } }>("/api/observability/runs", async (request, reply) => {
     reply.header("Cache-Control", "no-store");
-    return { configured: !!reader, runs: reader ? await reader.recent() : [] };
+    const scope = scopeOf(request.query.scope);
+    return { configured: !!reader, runs: reader ? await reader.recent(scope) : [] };
   });
   app.get("/api/observability/turns/:turnID", async (request, reply) => {
     reply.header("Cache-Control", "no-store");

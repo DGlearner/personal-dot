@@ -9,6 +9,7 @@ type Observation = {
   level?: string;
   statusMessage?: string;
   startTime: string;
+  completionStartTime?: string;
   endTime?: string;
   model?: string;
   totalCost?: number;
@@ -17,10 +18,15 @@ type Observation = {
   metadata?: Record<string, unknown>;
 };
 
-const rootName = /^personal-dot\.[\w-]+\.[\w-]+$/;
+export type DashboardScope = "daily" | "evaluation";
+const prefixes = { daily: "personal-dot.", evaluation: "personal-dot-eval." };
+const rootName = /^personal-dot(?:-eval)?\.[\w-]+\.[\w-]+$/;
+function inScope(name: string | undefined, scope: DashboardScope) {
+  return name?.startsWith(prefixes[scope]) && rootName.test(name);
+}
 const fields = "core,basic,time,metadata,model,usage,metrics";
-const rootFilter = JSON.stringify([
-  { column: "name", type: "string", operator: "starts with", value: "personal-dot." },
+const rootFilter = (scope: DashboardScope) => JSON.stringify([
+  { column: "name", type: "string", operator: "starts with", value: prefixes[scope] },
 ]);
 export const dashboardWindows = [1, 7, 30] as const;
 export type DashboardWindow = typeof dashboardWindows[number];
@@ -41,6 +47,7 @@ function summary(observation: Observation) {
   const { id, traceId, parentObservationId, name, type, level, statusMessage, startTime, endTime,
     model, totalCost, usageDetails, costDetails, metadata } = observation;
   const duration = Date.parse(endTime ?? "") - Date.parse(startTime);
+  const firstTextMs = Date.parse(observation.completionStartTime ?? "") - Date.parse(startTime);
   const usageReported = typeof metadata?.usage_reported === "boolean" ? metadata.usage_reported
     : typeof metadata?.reported_model_requests === "number" && typeof metadata?.model_requests === "number" &&
         metadata.model_requests > 0
@@ -50,11 +57,18 @@ function summary(observation: Observation) {
     id, traceId, parentObservationId, name, type, level, startTime, model,
     isRoot: observation.isRootObservation ?? !parentObservationId,
     durationMs: Number.isFinite(duration) ? Math.max(0, duration) : null,
+    firstTextMs: type === "GENERATION" && firstTextMs >= 0 ? firstTextMs : undefined,
     status: metadata?.status,
     reason: metadata?.reason ?? statusMessage,
     stopReason: metadata?.stop_reason,
     phase: metadata?.phase,
     source: metadata?.source,
+    evalBatch: typeof metadata?.eval_batch === "string" ? metadata.eval_batch : undefined,
+    evalCase: typeof metadata?.eval_case === "string" ? metadata.eval_case : undefined,
+    evalTurn: typeof metadata?.eval_turn === "number" ? metadata.eval_turn : undefined,
+    evalRequest: typeof metadata?.eval_request === "number" ? metadata.eval_request : undefined,
+    matched: typeof metadata?.matched === "number" ? metadata.matched : undefined,
+    goals: typeof metadata?.goals === "number" ? metadata.goals : undefined,
     taskID: typeof metadata?.task_id === "string" ? metadata.task_id : undefined,
     runID: typeof metadata?.run_id === "string" ? metadata.run_id : undefined,
     turnID: typeof metadata?.turn_id === "string" ? metadata.turn_id : undefined,
@@ -81,11 +95,11 @@ function summary(observation: Observation) {
 }
 
 export class LangfuseReader {
-  private readonly dashboardCache = new Map<DashboardWindow, {
+  private readonly dashboardCache = new Map<string, {
     expires: number;
     value: Awaited<ReturnType<LangfuseReader["loadDashboard"]>>;
   }>();
-  private readonly dashboardRequests = new Map<DashboardWindow, ReturnType<LangfuseReader["loadDashboard"]>>();
+  private readonly dashboardRequests = new Map<string, ReturnType<LangfuseReader["loadDashboard"]>>();
   private retryAt = 0;
 
   constructor(private readonly settings: Settings) {
@@ -131,11 +145,11 @@ export class LangfuseReader {
     }
   }
 
-  async recent() {
+  async recent(scope: DashboardScope = "daily") {
     const data = await this.page({
-      limit: "30", isRootObservation: "true", filter: rootFilter,
+      limit: "30", isRootObservation: "true", filter: rootFilter(scope),
     });
-    return data.data.filter(({ name, traceId }) => !!traceId && rootName.test(name ?? "")).map(summary);
+    return data.data.filter(({ name, traceId }) => !!traceId && inScope(name, scope)).map(summary);
   }
 
   async detail(traceId: string) {
@@ -167,28 +181,29 @@ export class LangfuseReader {
     return { observations: observations.map(summary), truncated: !!cursor };
   }
 
-  dashboard(days: DashboardWindow = 7) {
-    const cached = this.dashboardCache.get(days);
+  dashboard(days: DashboardWindow = 7, scope: DashboardScope = "daily") {
+    const key = scope + "-" + days;
+    const cached = this.dashboardCache.get(key);
     if (cached && cached.expires > Date.now()) return Promise.resolve(cached.value);
-    const active = this.dashboardRequests.get(days);
+    const active = this.dashboardRequests.get(key);
     if (active) return active;
-    const request = this.loadDashboard(days).then((value) => {
-      this.dashboardCache.set(days, { value, expires: Date.now() + dashboardTTL });
+    const request = this.loadDashboard(days, scope).then((value) => {
+      this.dashboardCache.set(key, { value, expires: Date.now() + dashboardTTL });
       return value;
-    }).finally(() => this.dashboardRequests.delete(days));
-    this.dashboardRequests.set(days, request);
+    }).finally(() => this.dashboardRequests.delete(key));
+    this.dashboardRequests.set(key, request);
     return request;
   }
 
-  private async loadDashboard(days: DashboardWindow) {
+  private async loadDashboard(days: DashboardWindow, scope: DashboardScope) {
     const end = Date.now();
     const window = { days, from: new Date(end - days * 86_400_000).toISOString(), to: new Date(end).toISOString() };
     const deadline = AbortSignal.timeout(20_000);
     const roots = new Map<string, Observation>();
     const rootScan = await this.scan({
-      isRootObservation: "true", filter: rootFilter, fromStartTime: window.from, toStartTime: window.to,
+      isRootObservation: "true", filter: rootFilter(scope), fromStartTime: window.from, toStartTime: window.to,
     }, rootLimits, deadline, (item) => {
-      if (!item.traceId || !rootName.test(item.name ?? "") || roots.has(item.traceId)) return false;
+      if (!item.traceId || !inScope(item.name, scope) || roots.has(item.traceId)) return false;
       roots.set(item.traceId, item);
       return true;
     });

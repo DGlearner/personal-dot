@@ -4,11 +4,13 @@ export const failed = (item) =>
 const usageTotals = () => ({
   tokens: 0, cached: 0, input: 0, measured: false, reported: 0, missing: 0,
 });
+const cacheTotals = () => ({ cached: 0, input: 0, count: 0, missing: 0 });
 
 export function summarizeRuns(runs, observations, truncated = false) {
   const board = new Map(runs.map((run) => [run.traceId, { run, items: new Map([[run.id, run]]) }]));
   for (const item of observations) board.get(item.traceId)?.items.set(item.id, item);
   const totals = usageTotals();
+  const cacheStages = { first: cacheTotals(), followUp: cacheTotals(), additional: cacheTotals() };
   const dots = new Map();
   const groups = new Map();
   const rows = [];
@@ -49,6 +51,16 @@ export function summarizeRuns(runs, observations, truncated = false) {
       const request = item.modelRequestID ? "request:" + item.modelRequestID : run.traceId + ":" + item.id;
       if (requests.has(request)) continue;
       requests.add(request);
+      if (item.evalTurn > 0 && item.evalRequest > 0) {
+        const stage = item.evalRequest > 1 ? cacheStages.additional
+          : item.evalTurn === 1 ? cacheStages.first : cacheStages.followUp;
+        if (item.inputTokens > 0 && Number.isFinite(item.cachedTokens) &&
+            item.cachedTokens >= 0 && item.cachedTokens <= item.inputTokens) {
+          stage.input += item.inputTokens;
+          stage.cached += item.cachedTokens;
+          stage.count++;
+        } else stage.missing++;
+      }
       for (const stats of [totals, dot, group].filter(Boolean)) {
         if (typeof item.tokens === "number") {
           stats.tokens += item.tokens;
@@ -68,5 +80,5 @@ export function summarizeRuns(runs, observations, truncated = false) {
       observations: [...items.values()], truncated, broken, touchedDots,
     });
   }
-  return { totals, dots, groups, rows };
+  return { totals, cacheStages, dots, groups, rows };
 }

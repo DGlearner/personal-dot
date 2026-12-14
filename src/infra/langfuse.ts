@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { LangfuseSpanProcessor } from "@langfuse/otel";
 import { propagation, ROOT_CONTEXT, SpanStatusCode, trace, type Span, type SpanContext } from "@opentelemetry/api";
 import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
+import { createAssistantMessageEventStream, type AssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { Run, Task, TaskStatus } from "../types.js";
 import type { PiModel } from "./model.js";
@@ -12,7 +13,31 @@ import type { GroupTurn, SerializedSpanContext } from "./group-turn.js";
 
 type Metadata = Record<string, string | number | boolean | null | undefined>;
 const prefix = "langfuse.observation.";
-const tracerName = "personal-dot";
+export const tracerName = "personal-dot";
+
+export function observeFirstText(original: AssistantMessageEventStream, onFirstText: () => void) {
+  const stream = createAssistantMessageEventStream();
+  const forward = async () => {
+    let seenText = false;
+    for await (const event of original) {
+      if (!seenText && event.type === "text_delta" && event.delta.trim()) {
+        seenText = true;
+        onFirstText();
+      }
+      stream.push(event);
+      if (event.type === "done" || event.type === "error") return;
+    }
+    stream.end(await original.result());
+  };
+  const result = forward().then(() => original.result()).catch((error: unknown) => {
+    stream.end();
+    throw error;
+  });
+  // Observe early failures while preserving the rejection for result() callers.
+  void result.catch(() => {});
+  stream.result = () => result;
+  return stream;
+}
 
 function metadata(span: Span, data: Metadata) {
   for (const [key, value] of Object.entries(data)) {
@@ -31,19 +56,23 @@ export class RunTracing {
   private readonly scope = new AsyncLocalStorage<Span>();
   private readonly runs = new AsyncLocalStorage<{ runID?: string; rootRunID?: string; turnID?: string }>();
 
-  constructor(private readonly provider: NodeTracerProvider) {
+  constructor(private readonly provider: NodeTracerProvider,
+    private readonly outer?: { span: Span; metadata: (type: string) => Metadata }) {
     this.tracer = provider.getTracer(tracerName);
   }
 
   private start(name: string, type: "agent" | "generation" | "tool" | "span", link?: SpanContext) {
-    const parent = this.scope.getStore();
+    // Explicit links (a completed group route) take precedence over the enclosing trace.
+    const parent = this.scope.getStore() ?? (link ? undefined : this.outer?.span);
     let context = parent ? trace.setSpan(ROOT_CONTEXT, parent) : ROOT_CONTEXT;
     if (!parent && link) {
       // The route span has ended. Tell the Langfuse processor that this trace already has a root.
       context = propagation.setBaggage(trace.setSpanContext(context, link),
         propagation.createBaggage({ langfuse_trace_id: { value: link.traceId } }));
     }
-    return this.tracer.startSpan(name, { attributes: { [prefix + "type"]: type } }, context);
+    const span = this.tracer.startSpan(name, { attributes: { [prefix + "type"]: type } }, context);
+    if (this.outer) metadata(span, this.outer.metadata(type));
+    return span;
   }
 
   private async observe<T>(
@@ -66,7 +95,7 @@ export class RunTracing {
 
   async route(turnID: string, groupID: string, model: PiModel | undefined, decide: (model?: PiModel) => Promise<GroupTurn["route"]>) {
     return this.observe("personal-dot.group.route", "span", (span) => this.runs.run({ turnID }, async () => {
-      span.setAttribute("session.id", groupID);
+      if (!this.outer) span.setAttribute("session.id", groupID);
       metadata(span, { turn_id: turnID, group_id: groupID });
       const provider = model && this.model(model, undefined, () => ({ phase: "group_route" }));
       const route = await decide(provider);
@@ -78,7 +107,7 @@ export class RunTracing {
   }
 
   run(task: Task, run: Run, model: PiModel, live: boolean, work: (span: Span) => Promise<void>, turn?: GroupTurn) {
-    const root = !this.scope.getStore() && !turn?.parent;
+    const root = !this.outer && !this.scope.getStore() && !turn?.parent;
     const parent = this.runs.getStore();
     const rootRunID = parent?.rootRunID ?? run.id;
     const turnID = turn?.id ?? parent?.turnID;
@@ -173,7 +202,10 @@ export class RunTracing {
         }
 
         try {
-          const stream = await provider.streamFn(model, context, options);
+          const original = await provider.streamFn(model, context, options);
+          const stream = observeFirstText(original, () => {
+            if (!ended) span.setAttribute(prefix + "completion_start_time", new Date(Date.now()).toISOString());
+          });
           void stream.result().then((message) => {
             if (ended) return;
             const { input, output, cacheRead, cacheWrite, cost } = message.usage;
@@ -182,7 +214,7 @@ export class RunTracing {
             if (raw !== null) span.setAttribute(prefix + "usage_details", JSON.stringify(raw ? {
               input: raw.input,
               output: raw.output,
-              input_cached_tokens: raw.hit,
+              input_cached_tokens: raw.hit ?? (raw.miss !== undefined ? raw.input - raw.miss : undefined),
               total: raw.total,
             } : {
               input: input + cacheRead + cacheWrite, output, input_cached_tokens: cacheRead,
@@ -247,13 +279,19 @@ export function langfuseConfiguration(env = process.env) {
   return { publicKey, secretKey, baseUrl: url.href.replace(/\/+$/, "") };
 }
 
-export function configuredTracing(env = process.env) {
+export function configuredTraceProvider(env = process.env, environment?: string) {
   const config = langfuseConfiguration(env);
   if (!config) return;
   const processor = new LangfuseSpanProcessor({
     ...config,
+    environment,
     mediaUploadEnabled: false,
     shouldExportSpan: ({ otelSpan }) => otelSpan.instrumentationScope.name === tracerName,
   });
-  return new RunTracing(new NodeTracerProvider({ spanProcessors: [processor] }));
+  return new NodeTracerProvider({ spanProcessors: [processor] });
+}
+
+export function configuredTracing(env = process.env) {
+  const provider = configuredTraceProvider(env);
+  if (provider) return new RunTracing(provider);
 }

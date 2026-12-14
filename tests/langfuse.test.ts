@@ -7,12 +7,62 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
 import { test } from "node:test";
+import { createAssistantMessageEventStream, normalizeContext, type AssistantMessage } from "@earendil-works/pi-ai";
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node";
 import { demoRepo } from "../scripts/demo-repo.js";
 import { Store } from "../src/infra/db.js";
 import { GitWorkspace } from "../src/infra/git.js";
-import { configuredTracing } from "../src/infra/langfuse.js";
+import { configuredTracing, RunTracing } from "../src/infra/langfuse.js";
+import { fixtureModel } from "../src/infra/model.js";
 import { LangfuseReader } from "../src/infra/langfuse-reader.js";
 import { createApp } from "../src/server.js";
+import type { Task } from "../src/types.js";
+
+test("generation records only the first visible text delta as completion start", async (t) => {
+  const exporter = new InMemorySpanExporter();
+  const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+  const tracing = new RunTracing(tracer);
+  t.after(() => tracing.close());
+  const fixture = fixtureModel({} as Task);
+  const context = normalizeContext({ messages: [] });
+  const original = createAssistantMessageEventStream();
+  const message: AssistantMessage = {
+    role: "assistant", api: fixture.model.api, provider: fixture.model.provider, model: fixture.model.id,
+    content: [{ type: "text", text: "private-visible-output" }], timestamp: Date.now(), stopReason: "stop",
+    usage: { input: 4, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 6,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+  };
+  const first = Date.now() + 100;
+  let clock = first - 50;
+  t.mock.method(Date, "now", () => clock);
+  const traced = tracing.model({ ...fixture, streamFn: () => original }, undefined, () => ({}));
+  const stream = await traced.streamFn(traced.model, context);
+  const events = stream[Symbol.asyncIterator]();
+  original.push({ type: "thinking_delta", contentIndex: 0, delta: "private-thinking", partial: message });
+  assert.equal((await events.next()).value?.type, "thinking_delta");
+  original.push({ type: "toolcall_delta", contentIndex: 0, delta: "private-tool-args", partial: message });
+  assert.equal((await events.next()).value?.type, "toolcall_delta");
+  original.push({ type: "text_delta", contentIndex: 0, delta: "  ", partial: message });
+  assert.equal((await events.next()).value?.type, "text_delta");
+  clock = first;
+  original.push({ type: "text_delta", contentIndex: 0, delta: "private-visible", partial: message });
+  assert.equal((await events.next()).value?.type, "text_delta");
+  clock += 100;
+  original.push({ type: "text_delta", contentIndex: 0, delta: "-output", partial: message });
+  original.push({ type: "done", reason: "stop", message });
+  assert.equal((await stream.result()).usage.totalTokens, 6);
+
+  const noDeltas = createAssistantMessageEventStream();
+  const doneOnly = tracing.model({ ...fixture, streamFn: () => noDeltas }, undefined, () => ({}));
+  const doneStream = await doneOnly.streamFn(doneOnly.model, context);
+  noDeltas.push({ type: "done", reason: "stop", message });
+  assert.equal((await doneStream.result()).stopReason, "stop");
+  await tracer.forceFlush();
+  const [withText, withoutText] = exporter.getFinishedSpans();
+  assert.equal(withText?.attributes["langfuse.observation.completion_start_time"], new Date(first).toISOString());
+  assert.equal(withoutText?.attributes["langfuse.observation.completion_start_time"], undefined);
+  assert.doesNotMatch(JSON.stringify([withText?.attributes, withoutText?.attributes]), /private-/);
+});
 
 test("the observability API reads Langfuse details without returning inputs or outputs", async () => {
   const traceId = "a".repeat(32);
@@ -165,4 +215,8 @@ test("a real OTLP export groups Agent spans and omits task contents", async () =
     assert.equal(child.parentSpanId, root.spanId);
   }
   assert.match(JSON.stringify(generation.attributes), /usage_details/);
+  assert.match(JSON.stringify(generation.attributes), /metadata\.history_scope/);
+  assert.match(JSON.stringify(generation.attributes), /metadata\.history_truncated/);
+  assert.match(JSON.stringify(generation.attributes), /metadata\.history_messages/);
+  assert.doesNotMatch(JSON.stringify(generation.attributes), /excerptThrough/);
 });
