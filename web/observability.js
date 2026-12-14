@@ -6,6 +6,8 @@ const template = document.querySelector("#run-template");
 const status = document.querySelector("#run-status");
 const refresh = document.querySelector("#refresh");
 const dashboardDays = document.querySelector("#dashboard-days");
+const dashboardScope = document.querySelector("#dashboard-scope");
+if (new URLSearchParams(location.search).get("scope") === "evaluation") dashboardScope.value = "evaluation";
 const dashboard = document.querySelector("#dashboard");
 const failedOnly = document.querySelector("#failed-only");
 const clearFilter = document.querySelector("#clear-filter");
@@ -32,6 +34,7 @@ const errors = {
   LANGFUSE_AUTH_FAILED: "Langfuse 认证失败，请核对项目密钥和区域地址。",
   LANGFUSE_READ_FAILED: "暂时无法读取 Langfuse，请检查服务地址后重试。",
   LANGFUSE_RATE_LIMITED: "Langfuse 请求过于频繁，请稍后刷新。",
+  EVAL_SCOPE_UNSUPPORTED: "当前服务尚未加载评测筛选功能。请重启 Personal Dot 后刷新。",
 };
 const nameFor = (kind, id) => names[kind][id] ?? (kind === "dots" ? dotLabels[id] ?? id ?? "未知" : "群聊 " + String(id ?? "").slice(0, 8));
 const cacheRate = ({ measured, cached, input }) => measured && input > 0
@@ -81,14 +84,18 @@ function renderTree(observations) {
       step.className = failed(item) ? "call-step call-failed" : "call-step";
       const title = document.createElement("strong");
       title.textContent = [failed(item) ? "失败" : null, labels[item.type] ?? item.type,
-        item.dotID ? nameFor("dots", item.dotID) : item.name].filter(Boolean).join(" · ");
+        item.evalTurn && "第 " + item.evalTurn + " 轮", item.evalRequest && "请求 " + item.evalRequest,
+        item.isRoot && item.evalCase ? item.evalCase : item.dotID ? nameFor("dots", item.dotID) : item.name].filter(Boolean).join(" · ");
       const details = document.createElement("span");
       details.textContent = [
         metrics(item), item.model, item.phase, item.reason,
         failed(item) && item.stopReason,
+        typeof item.firstTextMs === "number" && "首文本 " + number.format(item.firstTextMs) + " ms",
         typeof item.inputTokens === "number" && "输入 " + number.format(item.inputTokens),
         typeof item.outputTokens === "number" && "输出 " + number.format(item.outputTokens),
         typeof item.cachedTokens === "number" && "缓存 " + number.format(item.cachedTokens),
+        item.inputTokens > 0 && typeof item.cachedTokens === "number" &&
+          "命中 " + cacheRate({ measured: true, input: item.inputTokens, cached: item.cachedTokens }),
       ].filter(Boolean).join(" · ");
       step.append(title, details);
       row.append(step);
@@ -109,7 +116,7 @@ function renderRun({ run, observations, truncated, broken }) {
   card.classList.toggle("run-failed", broken);
   card.querySelector("strong").textContent = [
     broken ? "失败链路" : null, run.groupID ? nameFor("groups", run.groupID) : null,
-    nameFor("dots", run.dotID ?? dot), modeLabels[mode] ?? mode,
+    nameFor("dots", run.dotID ?? dot), run.evalCase ?? modeLabels[mode] ?? mode,
   ].filter(Boolean).join(" · ");
   const date = new Date(run.startTime);
   if (Number.isFinite(date.getTime())) {
@@ -119,6 +126,7 @@ function renderRun({ run, observations, truncated, broken }) {
   }
   card.querySelector(".run-metrics").textContent = [
     metrics(run),
+    typeof run.goals === "number" && "目标 " + run.matched + "/" + run.goals,
     typeof run.modelRequests === "number" && run.modelRequests + " 次模型调用",
     typeof run.toolCalls === "number" && run.toolCalls + " 次工具调用",
   ].filter(Boolean).join(" · ");
@@ -132,7 +140,8 @@ function renderRun({ run, observations, truncated, broken }) {
       const data = truncated ? await api("/api/observability/runs/" + encodeURIComponent(run.traceId))
         : { observations, truncated };
       const info = document.createElement("p");
-      info.textContent = "Trace ID " + run.traceId + (run.turnID ? " · Turn ID " + run.turnID : "") +
+      info.textContent = (run.evalBatch ? "批次 " + run.evalBatch + " · " : "") +
+        "Trace ID " + run.traceId + (run.turnID ? " · Turn ID " + run.turnID : "") +
         (data.truncated ? " · 仅显示部分步骤" : "");
       detail.replaceChildren(info, renderTree(data.observations));
     } catch (error) {
@@ -177,6 +186,19 @@ function draw() {
     return tile;
   });
   document.querySelector("#overview-stats").replaceChildren(...tiles);
+  const stages = document.querySelector("#cache-stages");
+  stages.hidden = dashboardScope.value !== "evaluation";
+  if (!stages.hidden) {
+    stages.replaceChildren(...[["first", "首轮首请求"], ["followUp", "追问首请求"], ["additional", "同轮追加请求"]]
+      .map(([key, label]) => {
+        const stage = model.cacheStages[key];
+        const tile = document.createElement("div");
+        const detail = stage.count + " 次 · 未命中 " + number.format(stage.input - stage.cached) + " Token";
+        tile.append(text("span", label + "命中率"), text("strong", cacheRate({ ...stage, measured: stage.count })),
+          text("small", (stage.count ? detail : "暂无有效样本") + (stage.missing ? " · " + stage.missing + " 次缺数据" : "")));
+        return tile;
+      }));
+  }
   renderCards("dots", dots);
   renderCards("groups", groups);
   clearFilter.hidden = !activeFilter;
@@ -202,10 +224,12 @@ function draw() {
 async function load() {
   refresh.disabled = true;
   dashboardDays.disabled = true;
+  dashboardScope.disabled = true;
   status.textContent = "正在读取 Langfuse…";
   try {
-    const { configured, runs, observations, truncated, rootsTruncated, childrenTruncated, dotNames, groupNames } =
-      await api("/api/observability/dashboard?days=" + encodeURIComponent(dashboardDays.value));
+    const { scope, configured, runs, observations, truncated, rootsTruncated, childrenTruncated, dotNames, groupNames } =
+      await api("/api/observability/dashboard?" + new URLSearchParams({ days: dashboardDays.value, scope: dashboardScope.value }));
+    if (dashboardScope.value === "evaluation" && scope !== "evaluation") throw new Error("EVAL_SCOPE_UNSUPPORTED");
     names = { dots: dotNames, groups: groupNames };
     model = summarizeRuns(runs, observations, truncated);
     dashboard.hidden = !runs.length;
@@ -216,8 +240,11 @@ async function load() {
       : rootsTruncated && childrenTruncated ? "运行和执行步骤均达到读取上限，当前统计不完整。"
       : rootsTruncated ? "运行记录达到读取上限，当前统计不完整。"
       : childrenTruncated ? "执行步骤达到读取上限，当前统计不完整。"
-      : runs.length ? "" : "暂无运行记录。完成一次 Dot 任务后，等待几秒再刷新。";
+      : runs.length ? "" : dashboardScope.value === "evaluation"
+        ? "暂无模型评测。启用追踪后运行真实模型评测，等待几秒再刷新。"
+        : "暂无运行记录。完成一次 Dot 任务后，等待几秒再刷新。";
   } catch (error) {
+    model = undefined;
     dashboard.hidden = true;
     pagination.hidden = true;
     list.replaceChildren();
@@ -225,10 +252,24 @@ async function load() {
   } finally {
     refresh.disabled = false;
     dashboardDays.disabled = false;
+    dashboardScope.disabled = false;
   }
 }
 
 refresh.addEventListener("click", load);
+dashboardScope.addEventListener("change", () => {
+  const url = new URL(location.href);
+  if (dashboardScope.value === "evaluation") url.searchParams.set("scope", "evaluation");
+  else url.searchParams.delete("scope");
+  history.replaceState(null, "", url);
+  page = 1;
+  activeFilter = undefined;
+  failedOnly.checked = false;
+  dashboard.hidden = true;
+  list.replaceChildren();
+  pagination.hidden = true;
+  void load();
+});
 dashboardDays.addEventListener("change", () => { page = 1; void load(); });
 failedOnly.addEventListener("change", () => { page = 1; draw(); });
 clearFilter.addEventListener("click", () => { activeFilter = undefined; page = 1; draw(); failedOnly.focus(); });

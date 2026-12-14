@@ -17,18 +17,28 @@
         </div>
         <div class="manga-mascot" aria-hidden="true"><span>✦</span><b>•ᴗ•</b><span>✧</span></div>
         <div class="overview-controls">
-          <label for="dashboard-days">统计范围</label>
-          <select id="dashboard-days">
-            <option value="1">最近 24 小时</option>
-            <option value="7" selected>最近 7 天</option>
-            <option value="30">最近 30 天</option>
-          </select>
+          <div class="overview-control-field">
+            <label for="dashboard-scope">数据来源</label>
+            <select id="dashboard-scope">
+              <option value="daily">日常运行</option>
+              <option value="evaluation">模型评测</option>
+            </select>
+          </div>
+          <div class="overview-control-field">
+            <label for="dashboard-days">统计范围</label>
+            <select id="dashboard-days">
+              <option value="1">最近 24 小时</option>
+              <option value="7" selected>最近 7 天</option>
+              <option value="30">最近 30 天</option>
+            </select>
+          </div>
           <button id="refresh" type="button">刷新</button>
         </div>
       </header>
       <p id="run-status" role="status"></p>
       <div id="dashboard" hidden>
         <section id="overview-stats" class="overview-stats" aria-label="运行总览"></section>
+        <section id="cache-stages" class="overview-stats" aria-label="评测分阶段缓存命中率" hidden></section>
         <div class="stat-groups">
           <section aria-labelledby="dot-stats-title"><h2 id="dot-stats-title">每个 Dot</h2><div id="dot-stats" class="stat-cards"></div></section>
           <section aria-labelledby="group-stats-title"><h2 id="group-stats-title">每个群聊</h2><div id="group-stats" class="stat-cards"></div></section>
