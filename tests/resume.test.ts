@@ -75,7 +75,8 @@ test("resume drafts accept only matching evidence and require an explicit save",
       assert.equal(saved.statusCode, 200, saved.body);
       assert.equal((await post(url, { taskID: task.id, title: "重复保存" })).json().title, "后端版");
 
-      for (const message of ["skill中一般含有多少层信息", "谢谢，先聊一下其他内容。", "写简历之前需要准备哪些资料？"]) {
+      for (const message of ["skill中一般含有多少层信息", "谢谢，先聊一下其他内容。", "写简历之前需要准备哪些资料？",
+        "修改简历亮点有哪些建议？", "生成简历项目条目需要哪些材料？", "把第二条改成什么比较好？"]) {
         const followUp = await post("/api/tasks/" + task.id + "/runs", { answer: message });
         assert.equal(followUp.statusCode, 202, followUp.body);
         for (let attempt = 0; attempt < 100 && ["planning", "executing"].includes(store.task(task.id).status); attempt++)
@@ -84,6 +85,8 @@ test("resume drafts accept only matching evidence and require an explicit save",
         assert.equal(answered.status, "completed", message);
         assert.equal(answered.receipt?.resume, undefined, message);
         assert.ok(answered.receipt?.conclusion.trim(), message);
+        assert.equal((await post("/api/workspace-memory/resume/" + followUp.json().id,
+          { taskID: task.id, title: "咨询不是草稿" })).statusCode, 404);
         assert.ok(!store.events(task.id, 0).some(({ runID, type, data }) =>
           runID === followUp.json().id && type === "tool_started" && (data as { name?: string }).name === "record_resume",
         ), message);
@@ -105,9 +108,9 @@ test("resume drafts accept only matching evidence and require an explicit save",
 test("resume questionnaire accepts only the run that requested it", async () => {
   const store = new Store(":memory:");
   const app = createApp({ store, git: new GitWorkspace() });
-  const post = (url: string, payload: object) => app.inject({
+  const post = (url: string, payload: object, key = randomUUID()) => app.inject({
     method: "POST", url, payload,
-    headers: { host: "localhost", "content-type": "application/json", "idempotency-key": randomUUID() },
+    headers: { host: "localhost", "content-type": "application/json", "idempotency-key": key },
   });
   try {
     const created = await post("/api/tasks", { mode: "resume", prompt: "帮我写一段实习项目经历" });
@@ -129,10 +132,17 @@ test("resume questionnaire accepts only the run that requested it", async () => 
     assert.equal((await post(path, { resumeQuestionnaire: { runID, fields } })).statusCode, 409);
     assert.equal(store.task(task.id).resumeInput, undefined);
     store.saveTask(waiting);
-    assert.equal((await post(path, { resumeQuestionnaire: { runID, fields } })).statusCode, 202);
+    const submission = { resumeQuestionnaire: { runID, fields } };
+    const key = randomUUID();
+    const accepted = await post(path, submission, key);
+    assert.equal(accepted.statusCode, 202);
     for (let attempt = 0; attempt < 100 && ["planning", "executing"].includes(store.task(task.id).status); attempt++)
       await delay(20);
     assert.equal(store.task(task.id).receipt?.resume?.project, fields.projectName);
+    const replay = await post(path, submission, key);
+    assert.equal(replay.statusCode, 202);
+    assert.deepEqual(replay.json(), accepted.json());
+    assert.equal(store.events(task.id, 0).filter(({ type }) => type === "run_started").length, 2);
     assert.equal((await post(path, { resumeQuestionnaire: { runID, fields } })).statusCode, 409);
   } finally {
     await app.close();
@@ -157,6 +167,11 @@ test("shortening a numbered highlight produces a separately savable draft", asyn
       const question = input.question as string;
       const consulting = question.endsWith("有什么好处？") || question.endsWith("怎么写？");
       assert.equal(writing, !consulting, question);
+      if (consulting) {
+        assert.equal(input.currentResumeHighlight?.number, 2);
+        assert.match(input.currentResumeHighlight.text, /工单列表/);
+        assert.doesNotMatch(text, /contributionQuote|previousResumeDraft|resumeMaterial/);
+      }
       const previous = input.previousResumeDraft?.highlights?.map(({ text }: { text: string }) => text);
       const revision = question.includes("第二条") ? 1 : question.includes("第三条") ? 2 : -1;
       if (writing && revision >= 0) assert.ok(previous, question);
@@ -221,6 +236,23 @@ test("shortening a numbered highlight produces a separately savable draft", asyn
       assert.deepEqual(saved.json().draft, revised.resume);
       previous = revised;
     }
+    const initialArchive = await post("/api/workspace-memory/resume/" + original.runID,
+      { taskID: task.id, title: "原始版本" });
+    assert.equal(initialArchive.statusCode, 200, initialArchive.body);
+    assert.deepEqual(initialArchive.json().draft, original.resume);
+    const currentArchive = (await app.inject({ url: "/api/workspace-memory/resume/" + previous.runID, headers })).json().saved;
+    assert.deepEqual(currentArchive.draft, previous.resume);
+    const otherTask = (await post("/api/tasks", { mode: "resume", prompt: "另一个项目" })).json();
+    assert.equal((await post("/api/workspace-memory/resume/" + original.runID,
+      { taskID: otherTask.id, title: "跨会话保存" })).statusCode, 404);
+    const wrongItem = await post(path + "/runs", { answer: "把第5条改短一点" });
+    assert.equal(wrongItem.statusCode, 202, wrongItem.body);
+    for (let attempt = 0; attempt < 100 && ["planning", "executing"].includes(store.task(task.id).status); attempt++)
+      await delay(20);
+    const waiting = store.task(task.id);
+    assert.equal(waiting.status, "awaiting_user");
+    assert.equal(waiting.receipt?.resume, undefined);
+    assert.match(waiting.receipt?.conclusion ?? "", /只有 3 条亮点/);
   } finally {
     await app.close();
     store.close();
@@ -328,9 +360,20 @@ test("saved resume revisions keep original evidence attached to the original tex
     { title: "查询", text: "参与工单检索实现", contributionQuote: originalContribution, evidenceIDs: ["search"] },
     { title: "分页", text: "参与分页实现", contributionQuote: originalContribution, evidenceIDs: ["pagination"] },
   ];
+  const changedText = "主导工单检索且提升40%";
   const app = createApp({ store, git: new GitWorkspace(), model: {
     ...fixture,
-    streamFn(model) {
+    streamFn(model, context) {
+      const user = context.messages.at(-1);
+      const text = user?.role === "user" && (typeof user.content === "string" ? user.content :
+        user.content.flatMap((part) => part.type === "text" ? [part.text] : []).join(""));
+      const question = text ? JSON.parse(text).question as string : "";
+      const rewriting = question.includes("第一条改成") || question === "润色简历条目";
+      const shortening = question === "第二条再短一点";
+      const edited = originalHighlights.map((highlight, index) => ({
+        ...highlight, text: index === 0 ? changedText : question === "润色简历条目" ? highlight.text : "误改了另一条",
+      }));
+      if (shortening) edited[1]!.text = "主导分页";
       const stream = createAssistantMessageEventStream();
       stream.push({ type: "done", reason: "toolUse", message: {
         role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
@@ -338,15 +381,18 @@ test("saved resume revisions keep original evidence attached to the original tex
           input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
         },
-        content: [{ type: "toolCall", id: "save", name: "record_resume",
-          arguments: { overview: "工单协作", highlights: originalHighlights } }],
+        content: [
+          { type: "toolCall", id: "save", name: "record_resume",
+            arguments: { overview: "工单协作", highlights: rewriting || shortening ? edited : originalHighlights } },
+          { type: "toolCall", id: "duplicate", name: "record_resume", arguments: { overview: "重复提交", highlights: originalHighlights } },
+        ],
       } });
       return stream;
     },
   } });
   const headers = { host: "localhost", "content-type": "application/json" };
-  const post = (url: string, payload: object) => app.inject({
-    method: "POST", url, payload, headers: { ...headers, "idempotency-key": randomUUID() },
+  const post = (url: string, payload: object, key = randomUUID()) => app.inject({
+    method: "POST", url, payload, headers: { ...headers, "idempotency-key": key },
   });
   const get = (url: string) => app.inject({ url, headers }).then((response) => response.json());
   const date = "2026-12-09";
@@ -369,15 +415,23 @@ test("saved resume revisions keep original evidence attached to the original tex
     const archived = await post(path, { taskID: task.id, title: "初稿", resumeDate: date });
     assert.equal(archived.statusCode, 200, archived.body);
     const first = archived.json();
+    assert.equal(first.draft.overview, "工单协作");
     assert.equal(first.verification.status, "original");
     assert.deepEqual(first.citations, refs);
     const original = first.original;
-    const titleOnly = await post(path + "/edit", { title: "新标题", resumeDate: date, content: original.content });
+    const version = first.updatedAt ?? first.savedAt;
+    const rename = { title: "新标题", resumeDate: date, content: original.content, expectedVersion: version };
+    const renameKey = randomUUID();
+    const titleOnly = await post(path + "/edit", rename, renameKey);
     assert.equal(titleOnly.statusCode, 200, titleOnly.body);
     assert.equal(titleOnly.json().verification.status, "original");
     assert.deepEqual(titleOnly.json().citations, refs);
+    assert.ok(titleOnly.json().updatedAt > version);
+    const stale = await post(path + "/edit", { ...rename, title: "旧窗口提交" });
+    assert.equal(stale.statusCode, 409, stale.body);
+    assert.deepEqual(stale.json(), { error: "RESUME_EDIT_STALE" });
 
-    const perItem = await post(path + "/edit", { title: "逐条编辑", resumeDate: date,
+    const perItem = await post(path + "/edit", { title: "逐条编辑", resumeDate: date, expectedVersion: titleOnly.json().updatedAt,
       highlightEdits: [{ index: 0, text: "主导工单检索且提升40%" }],
     });
     assert.equal(perItem.statusCode, 200, perItem.body);
@@ -386,6 +440,8 @@ test("saved resume revisions keep original evidence attached to the original tex
     assert.deepEqual(partial.verification.highlights.map(({ status }: { status: string }) => status), ["needs_review", "original"]);
     assert.deepEqual(partial.citations, [refs[1]]);
     assert.deepEqual(partial.original, original);
+    assert.deepEqual((await post(path + "/edit", rename, renameKey)).json(), titleOnly.json());
+    assert.deepEqual((await get(path)).saved, partial);
     const restored = await post(path + "/edit", { title: "恢复原亮点", resumeDate: date,
       highlightEdits: [{ index: 0, text: "参与工单检索实现" }],
     });
@@ -409,6 +465,34 @@ test("saved resume revisions keep original evidence attached to the original tex
     assert.equal(legacyReopened.verification.status, "needs_review");
     assert.deepEqual(legacyReopened.citations, []);
     assert.deepEqual(legacyReopened.original.citations, refs);
+
+    async function revise(answer: string) {
+      const revision = await post("/api/tasks/" + task.id + "/runs", { answer });
+      assert.equal(revision.statusCode, 202, revision.body);
+      for (let i = 0; i < 100 && ["planning", "executing"].includes(store.task(task.id).status); i++) await delay(20);
+      const receipt = store.task(task.id).receipt!;
+      assert.equal(receipt.runID, revision.json().id);
+      return receipt;
+    }
+    const revised = await revise("把第一条改成" + changedText);
+    assert.deepEqual(revised.resume?.highlights.map(({ text, evidenceIDs }) => ({ text, evidenceIDs })), [
+      { text: changedText, evidenceIDs: [] },
+      { text: originalHighlights[1]!.text, evidenceIDs: ["pagination"] },
+    ]);
+    assert.deepEqual(revised.citations, [refs[1]]);
+    const revisionArchive = await post("/api/workspace-memory/resume/" + revised.runID,
+      { taskID: task.id, title: "重写稿" });
+    assert.equal(revisionArchive.statusCode, 200, revisionArchive.body);
+    assert.deepEqual(revisionArchive.json().citations, [refs[1]]);
+    const polished = await revise("润色简历条目");
+    assert.deepEqual(polished.resume?.highlights.map(({ evidenceIDs }) => evidenceIDs), [[], ["pagination"]]);
+    assert.deepEqual(polished.citations, [refs[1]]);
+
+    const shortened = await revise("第二条再短一点");
+    assert.equal(shortened.resume?.highlights[1]?.text, "主导分页");
+    assert.deepEqual(shortened.resume?.highlights[1]?.evidenceIDs, []);
+    assert.deepEqual(shortened.citations, []);
+    assert.equal(shortened.evidenceSource, undefined);
   } finally {
     await app.close();
     store.close();

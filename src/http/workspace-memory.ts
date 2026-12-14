@@ -50,10 +50,14 @@ export function registerWorkspaceMemoryRoutes(
     const runID = param(request);
     return operation(request, "workspace_resume/" + runID, false, () => {
       const task = store.task(taskID);
-      const receipt = task.mode === "resume" ? store.completedReceipt(taskID, runID) : undefined;
-      if (!receipt?.resume) throw new Error("NOT_FOUND");
+      if (task.mode !== "resume" || task.dotID !== "resume") throw new Error("NOT_FOUND");
       const saved = store.get<ResumeMemory>("workspace_resume", runID);
-      if (saved) return resumeMemoryWithVerification(saved);
+      if (saved) {
+        if (saved.taskID !== taskID) throw new Error("NOT_FOUND");
+        return resumeMemoryWithVerification(saved);
+      }
+      const receipt = store.completedReceipt(taskID, runID);
+      if (receipt?.runID !== runID || !receipt.resume) throw new Error("NOT_FOUND");
       return store.put<ResumeMemory>("workspace_resume", resumeMemoryWithVerification({
           id: runID, taskID, title: title.trim(), savedAt: now(), draft: receipt.resume,
           resumeDate, content: content?.trim(),
@@ -63,9 +67,10 @@ export function registerWorkspaceMemoryRoutes(
   });
 
   app.post("/api/workspace-memory/resume/:id/edit", async (request) => {
-    const { title, resumeDate, content, highlightEdits } = input(request, object({
+    const { title, resumeDate, content, highlightEdits, expectedVersion } = input(request, object({
       title: resumeEditor.title,
       resumeDate: resumeEditor.resumeDate,
+      expectedVersion: Type.Optional(string(40)),
       content: Type.Optional(resumeEditor.content),
       highlightEdits: Type.Optional(Type.Array(object({
         index: Type.Integer({ minimum: 0, maximum: 3 }),
@@ -77,9 +82,13 @@ export function registerWorkspaceMemoryRoutes(
     const runID = param(request);
     return operation(request, "workspace_resume/" + runID, false, () => {
       const saved = store.require<ResumeMemory>("workspace_resume", runID);
+      const version = saved.updatedAt ?? saved.savedAt;
+      if (expectedVersion !== undefined && expectedVersion !== version) throw new Error("RESUME_EDIT_STALE");
+      const previousTime = Date.parse(version);
+      const updatedAt = new Date(Math.max(Date.now(), Number.isFinite(previousTime) ? previousTime + 1 : 0)).toISOString();
       return store.put<ResumeMemory>("workspace_resume", {
         ...editResumeMemory(saved, { content, highlightEdits }),
-        title: title.trim(), resumeDate, updatedAt: now(),
+        title: title.trim(), resumeDate, updatedAt,
       });
     });
   });

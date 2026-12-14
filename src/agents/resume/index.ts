@@ -4,7 +4,7 @@ import { awaitingInput, type DotDefinition, type PreparedDot, type RunOutcome } 
 import type { Store } from "../../infra/db.js";
 import type { ChatGroup, ProjectMemory, Receipt, Repository, ResumeDraft, ResumeQuestionnaireSeed } from "../../types.js";
 import { object, string, tool } from "../../tools/tool.js";
-import { shortenHighlight } from "./revision.js";
+import { editDraft, requestedHighlight } from "./revision.js";
 import { resumeStructureInstructions, resumeStructureSkill } from "./structure.js";
 
 const projectEntrySkill = { id: "resume-project-entry", name: "简历项目条目" };
@@ -34,12 +34,15 @@ function requestsResumeDraft(message: string, hasMaterial: boolean) {
     "(?:再|重新|直接)?\\s*" + action + ".{0,18}" + subject +
     "(?!之前|以后|的时候|怎么|应不应该|需要注意)",
   );
-  const revision = /^(?:请|帮我|可以)?\s*(?:(?:再|重新)(?:生成|写|来)(?:一|个)?版|(?:把)?(?:第[一二三四\d]+条|这段|这个条目)(?:改|压缩|精简|润色|重写)|(?:再|更)(?:简短|精简|具体)一点)/;
+  const anotherDraft = /^(?:请|帮我|可以)?\s*(?:再|重新)(?:生成|写|来)(?:一|个)?版/;
+  const contextualRevision = /^(?:请|帮我|可以)?\s*(?:(?:把)?(?:这段|这个条目)(?:改|压缩|精简|润色|重写)|(?:再|更)(?:简短|精简|具体)一点)/;
   if (/^(?:先|暂时)?(?:不要|别|不用)(?:再)?(?:写|生成|改|整理|润色)/.test(message)) return false;
   if (/(?:有什么|有何|为什么|怎么|怎样|如何|是否)(?:好处|影响|理解|看待|处理|写(?:得(?:好|更好))?)[？?。\s]*$/.test(message)) return false;
+  if (/(?:有|需要|要)(?:哪些|什么)(?:建议|资料|材料|信息|要求|注意事项|技巧)[？?。\s]*$/.test(message)) return false;
+  if (/(?:改成|改为|写成|换成)(?:什么|怎样|哪种)(?:样子|内容|写法)?(?:会|更|比较)?(?:好|合适)?[？?。\s]*$/.test(message)) return false;
   const contextualDraft = /^(?:好[，,]\s*)?(?:(?:可以|请|帮我|给我)\s*)*(?:把(?:它|这一段|这段|这个项目|上述内容)\s*)?(?:写|整理|改写)成(?:一个|一条|一段)?(?:简历|项目)?条目(?:吧|吗|看看)?[。！!？?\s]*$/;
   return explicit.test(message) || contextualDraft.test(message) ||
-    (hasMaterial && (revision.test(message) || shortenHighlight.test(message)));
+    (hasMaterial && (anotherDraft.test(message) || contextualRevision.test(message) || requestedHighlight(message) !== undefined));
 }
 
 type ResumePreparation = PreparedDot & {
@@ -82,6 +85,7 @@ export const resume: DotDefinition = {
     const submittedQuestionnaire = !!task.resumeInput && !answer && !!task.receipt?.resumeQuestionnaire;
     const startsWithMaterial = !!task.resumeInput && !answer && task.status === "created";
     const source = task.evidenceHandoff;
+    const wantsDraft = requestsResumeDraft(message, !!task.resumeInput);
     if (!task.collaboration && /(?:结构化|提取|识别|按模板整理).{0,12}(?:简历|教育经历)|(?:简历|整份简历).{0,12}(?:结构化|按模板整理|提取信息)/s.test(message)) {
       return {
         ...answerNormally(run.id, message, ""),
@@ -101,7 +105,9 @@ export const resume: DotDefinition = {
         },
       };
     }
-    if (!task.resumeInput && source?.repository) {
+    // A group verification result reaches this run before it is persisted on the task.
+    if (!task.resumeInput && source?.repository &&
+        (wantsDraft || source.sourceRunID !== store.task(task.id).evidenceHandoff?.sourceRunID)) {
       const gap = "请填写你在这个项目中亲自完成的部分和目标岗位。";
       return awaitingInput({
         runID: run.id, conclusion: "已核实项目实现。" + gap,
@@ -111,8 +117,14 @@ export const resume: DotDefinition = {
       }, gap, "USER_REQUIRED");
     }
     if ((!task.resumeInput && task.collaboration) || (!submittedQuestionnaire && !startsWithMaterial &&
-        !requestsResumeDraft(message, !!task.resumeInput))) {
-      return answerNormally(run.id, message, collaborationInstructions);
+        !wantsDraft)) {
+      const conversation = answerNormally(run.id, message, collaborationInstructions);
+      const reference = task.resumeInput && !task.collaboration ? requestedHighlight(message) : undefined;
+      if (!reference) return conversation;
+      const highlight = store.latestResumeDraft(task.id)?.highlights[reference.index];
+      return highlight ? { ...conversation, promptContext: {
+        currentResumeHighlight: { number: reference.index + 1, text: highlight.text },
+      } } : conversation;
     }
     if (!task.resumeInput) {
       let questionnaire: ResumeQuestionnaireSeed | undefined;
@@ -133,6 +145,7 @@ export const resume: DotDefinition = {
             projectSummary: Type.Optional(string(3000)),
             contribution: Type.Optional(string(8000)),
           }), async (fields) => {
+            if (questionnaire) return { requested: true };
             const { contribution, ...projectFields } = fields;
             const quote = contribution?.trim();
             const userTexts = [task.prompt, ...userInputs, answer];
@@ -166,12 +179,16 @@ export const resume: DotDefinition = {
       ? store.get<ProjectMemory>("workspace_project", legacyRepository.id)
       : undefined;
     const project = projectName || legacyRepository?.name || "";
-    const shortMatch = message.match(shortenHighlight);
-    const shorten = !!shortMatch;
-    const highlightIndex = shortMatch ? Math.max("一二三四".indexOf(shortMatch[1]!), "1234".indexOf(shortMatch[1]!)) : -1;
-    const previousDraft = shorten ? store.latestResumeDraft(task.id) : undefined;
-    if (previousDraft && !previousDraft.highlights[highlightIndex]) {
-      const gap = `当前简历条目只有 ${previousDraft.highlights.length} 条亮点，请指定第 1 到第 ${previousDraft.highlights.length} 条。`;
+    const usingExistingMaterial = !submittedQuestionnaire && !startsWithMaterial;
+    const highlight = usingExistingMaterial ? requestedHighlight(message) : undefined;
+    const highlightIndex = highlight?.index;
+    const shorten = highlight?.shorten;
+    const previousDraft = usingExistingMaterial && (highlightIndex !== undefined || editDraft.test(message))
+      ? store.latestResumeDraft(task.id) : undefined;
+    if (highlightIndex !== undefined && !previousDraft?.highlights[highlightIndex]) {
+      const gap = previousDraft
+        ? `当前简历条目只有 ${previousDraft.highlights.length} 条亮点，请指定第 1 到第 ${previousDraft.highlights.length} 条。`
+        : "当前会话还没有已生成的简历条目，请先生成项目条目。";
       return awaitingInput({ runID: run.id, conclusion: gap, citations: [], gaps: [] }, gap, "USER_REQUIRED");
     }
     const contributionSources = [confirmed, ...previousDraft?.highlights.map(({ contributionQuote }) => contributionQuote) ?? [],
@@ -188,14 +205,26 @@ export const resume: DotDefinition = {
         evidenceIDs: Type.Array(string(64), { maxItems: 8 }),
       }), { minItems: 2, maxItems: 4 }),
     }), async (entry) => {
-      if (previousDraft) {
+      if (draft) return { saved: true };
+      if (previousDraft && highlightIndex !== undefined) {
         const original = previousDraft.highlights[highlightIndex];
         const revision = entry.highlights[highlightIndex]?.text.trim();
-        if (!original || !revision || Array.from(revision).length >= Array.from(original.text.trim()).length)
+        if (!original || !revision || revision === original.text.trim()) throw new Error("HIGHLIGHT_NOT_CHANGED");
+        if (shorten && Array.from(revision).length >= Array.from(original.text.trim()).length)
           throw new Error("HIGHLIGHT_NOT_SHORTER");
+        const trimsOriginal = shorten && original.text.trim().startsWith(revision);
         entry = { overview: previousDraft.overview, highlights: previousDraft.highlights.map((highlight, index) =>
           ({ ...highlight, title: "title" in highlight ? highlight.title : `亮点 ${index + 1}`,
-            text: index === highlightIndex ? revision : highlight.text })) };
+            text: index === highlightIndex ? revision : highlight.text,
+            evidenceIDs: index === highlightIndex && !trimsOriginal ? [] : highlight.evidenceIDs.filter((id) => references.has(id)),
+          })) };
+      } else if (previousDraft) {
+        entry.highlights = entry.highlights.map((highlight) => {
+          const unchanged = previousDraft.highlights.find((item) =>
+            "title" in item && item.title === highlight.title && item.text === highlight.text &&
+            item.contributionQuote === highlight.contributionQuote);
+          return { ...highlight, evidenceIDs: unchanged?.evidenceIDs.filter((id) => references.has(id)) ?? [] };
+        });
       }
       for (const highlight of entry.highlights) {
         if (!highlight.contributionQuote.trim() ||
@@ -210,8 +239,8 @@ export const resume: DotDefinition = {
       question: submittedQuestionnaire ? "根据刚提交的问卷生成项目简历条目。" : message,
       executionMode: "task",
       systemInstructions: instructions + collaborationInstructions + (previousDraft
-        ? "\n使用 previousResumeDraft 作为修订底稿。只改写用户指定的亮点，保留其余条目及证据。用 record_resume 再提交完整条目。"
-        : ""),
+        ? "\n使用 previousResumeDraft 作为修订底稿。改写的事实需要重新核对。用 record_resume 再提交完整条目。" +
+          (highlightIndex === undefined ? "" : "只改写用户指定的亮点，保留其余条目及证据。") : ""),
       promptContext: {
         ...(previousDraft ? { previousResumeDraft: previousDraft } : {}),
         resumeMaterial: {
@@ -231,7 +260,8 @@ export const resume: DotDefinition = {
         resume: draft,
         citations: [...new Set(draft?.highlights.flatMap(({ evidenceIDs }) => evidenceIDs) ?? [])]
           .map((id) => references.get(id)!),
-        evidenceSource: source ? { taskID: source.sourceTaskID, runID: source.sourceRunID } : undefined,
+        evidenceSource: source && (!previousDraft || draft?.highlights.some(({ evidenceIDs }) => evidenceIDs.length))
+          ? { taskID: source.sourceTaskID, runID: source.sourceRunID } : undefined,
         gaps: source?.gaps ?? [],
       }),
       complete(receipt: Receipt) {
