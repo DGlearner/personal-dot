@@ -1,4 +1,3 @@
-import { showPlan } from "./task-plan.js";
 import { dotIcon, element } from "../core/dom.js";
 import { getDot, labels, state, taskDot, toolLabels } from "../core/state.js";
 import { appendMessageTime, flushMarkdown, renderMarkdown, renderReceipt, renderRunUsage, section } from "./messages.js";
@@ -93,7 +92,6 @@ export function createRunRenderer(task, renderFrame, selectClaim, resumeFrom, su
       showProgress(run, event.data.revalidate ? "正在重新验证" : "正在生成回复");
     }
     const activeRun = progress.get(event.runID);
-    if (event.type === "task_plan_updated") showPlan(activeRun, event.data);
     if (event.type === "model_requested") {
       const { phase, start, end, retry, batch, total, request } = event.data;
       if (phase === "extract") {
@@ -161,15 +159,6 @@ export function createRunRenderer(task, renderFrame, selectClaim, resumeFrom, su
       const partial = partialNodes.get(event.runID);
       if (partial) flushMarkdown(partial);
       const receipt = event.data.receipt;
-      showPlan(activeRun, receipt?.taskPlan);
-      if (event.data.reason === "RUN_INTERRUPTED") {
-        const hint = task.mode === "inspect" && !task.groupID
-          ? "服务中断，本轮未完成。回复「继续」可尝试从上次查证进度接着查。"
-          : task.mode === "review" && !task.groupID
-          ? "服务中断，本轮未完成。若正在拆解完整转写，可回复「继续复盘」尝试恢复进度。"
-          : "服务中断，本轮未完成。请先核对已保存的内容，再决定是否重试。";
-        replyBody(event.runID).append(element("p", hint, "reply-interrupted"));
-      }
       const run = progress.get(event.runID);
       const messages = replies.get(event.runID) ?? [];
       const lastReply = messages.at(-1) ?? (receipt ? replyBody(event.runID) : undefined);

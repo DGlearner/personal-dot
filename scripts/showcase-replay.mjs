@@ -1,9 +1,5 @@
 import { $, dotIcon, element } from "../web/core/dom.js";
-import { bindThemeToggle, initTheme } from "../web/core/theme.js";
 import { failed, summarizeRuns } from "../web/observability-stats.js";
-
-initTheme();
-bindThemeToggle($("theme-toggle"));
 import { renderMarkdown, section } from "../web/view/messages.js";
 import { sessions } from "./showcase-sessions.mjs";
 import { groupSession, library } from "./showcase-library.mjs";

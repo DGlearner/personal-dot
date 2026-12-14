@@ -2,7 +2,6 @@ import { api } from "./core/api.js";
 import { $, perform } from "./core/dom.js";
 import { parseDotPath } from "./core/routes.js";
 import { getDot, profileHash, state } from "./core/state.js";
-import { bindThemeToggle, initTheme } from "./core/theme.js";
 import { showPendingActions } from "./view/action-recovery.js";
 import { bindSearch, createAssistant, renderAssistantDirectory } from "./view/assistants.js";
 import { bootstrap, registerRepository } from "./view/bootstrap.js";
@@ -13,8 +12,6 @@ import { bindProfile, openProfile, showProfileName } from "./view/profile.js";
 import { dot, draft, openDot } from "./view/sessions.js";
 import { openGroup, openTask } from "./view/task.js";
 
-initTheme();
-bindThemeToggle($("theme-toggle"));
 bindComposer();
 window.addEventListener("pending-action", () => showPendingActions(openTask, openWorkspaceMemory));
 bindDotPanel(() => {
